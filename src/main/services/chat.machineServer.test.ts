@@ -12,9 +12,12 @@ import { defaultChatAgentPermissions, normalizeChatAgentPermissions } from "../.
 import type { ChatImageAttachment, ChatMessage, ChatParticipant, Conversation } from "../../shared/types";
 import { isDeviceEventBlobReference } from "../../shared/deviceEventBlobs";
 import { TURN_FINISHED_NOTE_SOURCE } from "../../shared/turnFinishedNoteSource";
+import { ACCORD_CLOSED_SOURCE, accordClosedLaunchId, accordRefusedLines } from "../../shared/accordProgress";
 import { HubOps } from "../../hub/hubOps";
 import { HubServer } from "../../hub/hubServer";
 import { ChatService } from "./chat";
+import { chatParts } from "./chat/test/chatParts";
+import { buildChatParticipantStatusMap } from "../../shared/chatRosterStatus";
 import { DeviceIdentityService } from "./deviceIdentity";
 import { ChatSearchService } from "./chatSearch";
 import { HubClient, HubHttpError } from "./hubClient";
@@ -59,8 +62,8 @@ function chatService(storage: StorageService, turns: Turn[], device: Turn["devic
   const cliRunner = { async detectAgents() { return []; }, async contextUsageForSession() { return undefined; },
     async closeConversationSessions(conversationId: string) { control.closed?.push(conversationId); } };
   const chat = new ChatService(storage as never, settings as never, cliRunner as never, { async write(event: string, payload: Record<string, unknown>) { trace(device, event, payload); } } as never);
-  (chat as unknown as { ensureHistoryFiles: () => Promise<string> }).ensureHistoryFiles = async () => tmpdir();
-  (chat as unknown as { runParticipantTurn: (...args: unknown[]) => Promise<ChatMessage[]> }).runParticipantTurn = async (_conversation, participant, trigger, runId, signal, _progress, options) => {
+  (chatParts(chat).chatHistory as unknown as { ensureHistoryFiles: () => Promise<string> }).ensureHistoryFiles = async () => tmpdir();
+  (chatParts(chat).participantTurn as unknown as { runParticipantTurn: (...args: unknown[]) => Promise<ChatMessage[]> }).runParticipantTurn = async (_conversation, participant, trigger, runId, signal, _progress, options) => {
     const turn: Turn = { device, participantId: (participant as ChatParticipant).id, triggerId: (trigger as ChatMessage).id, runId: runId as string,
       signal: signal as AbortSignal, settingsAtStart: control.settingsApplied?.() };
     turns.push(turn);
@@ -105,7 +108,7 @@ async function setup(t: test.TestContext) {
   const desktopControl = { hold: false, releases: [] as Array<() => void> };
   const applied: MachineSettingsDocument[] = [];
   const machineControl = { hold: false, releases: [] as Array<() => void>, settingsApplied: () => applied.length, takes: true, closed: [] as string[],
-    reply: undefined as ((pending: ChatMessage) => void) | undefined };
+    reply: undefined as ((pending: ChatMessage) => void) | undefined, prepareDelayMs: 0 };
   const desktopChat = chatService(desktopStorage, turns, "desktop", desktopControl);
   const machineChat = chatService(machineStorage, turns, "machine", machineControl);
 
@@ -165,6 +168,9 @@ async function setup(t: test.TestContext) {
   // plays a held or idle-fenced runtime), then its settings and project folder.
   machineChat.setServerTurnPreparation(async (turn) => {
     if (!machineControl.takes) return false;
+    // A real machine reaches the server over the internet and syncs the
+    // project here: that takes it a second or more, not a few milliseconds.
+    if (machineControl.prepareDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, machineControl.prepareDelayMs));
     await machineSettings.refresh("turn");
     await machineChat.refreshMachineRepository(turn.conversationId);
     return true;
@@ -229,7 +235,7 @@ function localChat(id: string, extra: Partial<Conversation> = {}): Conversation 
   } as Conversation;
 }
 
-const save = (chat: ChatService, conversation: Conversation) => (chat as unknown as { saveConversation(c: Conversation): Promise<void> }).saveConversation(conversation);
+const save = (chat: ChatService, conversation: Conversation) => (chatParts(chat).store as unknown as { saveConversation(c: Conversation): Promise<void> }).saveConversation(conversation);
 
 async function linked(t: test.TestContext, conversation: Conversation) {
   const h = await setup(t);
@@ -261,6 +267,28 @@ test("a message on the computer to a machine member is taken and answered by the
     !chat!.messages.some((message) => message.metadata?.serverPlaceholder));
   assert.equal(shown!.messages.filter((message) => message.role === "participant").length, 1, "one bubble for the member");
   await until(async () => h.desktopChat.liveRunIds().length, (count) => count === 0);
+});
+
+test("a message on the computer to a machine member that watches the chat runs it once: its watch does not wake it again for the same message", async (t) => {
+  // The machine reads the User's message from the server before it takes the
+  // member's turn (it makes its settings and project current first); its
+  // watch must not answer that message a second time meanwhile.
+  const watcher: ChatParticipant = { ...remote, autoWatch: true };
+  const h = await linked(t, localChat("chat-watch", { metadata: { participants: [desk, watcher], participantSessions: [], running: false, warnings: [] } as never }));
+  // The User's machine took 1-2 s to start the turn (her logs, 2026-11-18).
+  h.machineControl.prepareDelayMs = 1_000;
+  await h.desktopChat.sendMessage({ conversationId: "chat-watch", content: "@drew hello" } as never);
+  const done = await until(() => h.page("chat-watch"), (page) => page.turns.some((turn) => turn.state === "finished"));
+  const user = done.messages.find((message) => message.role === "user")!;
+  // Long enough for a second wake to start, as it did 1 s after the message on
+  // the User's machine.
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  await until(async () => h.desktopChat.liveRunIds().length + h.machineChat.liveRunIds().length, (count) => count === 0);
+  assert.deepEqual(h.turns.map((turn) => [turn.device, turn.runId]), [["machine", hubTurnRunId(user.id, remote.id)]], "run once, on the machine");
+  const machine = await h.machineStorage.getConversation("chat-watch");
+  assert.equal(machine!.messages.some((message) => message.metadata?.autoWatchTrigger), false, "no watch wake for a message asked of the member");
+  const page = await h.page("chat-watch");
+  assert.equal(page.messages.filter((message) => message.role === "participant").length, 1, "one reply on the server");
 });
 
 test("Stop on the computer stops the machine's turn, shown as waiting until the machine confirms", async (t) => {
@@ -380,6 +408,76 @@ test("a turn the machine has not taken is stopped on the server and never starts
   assert.ok(desktop!.messages.some((message) => message.role === "participant" && message.content === "machine reply to @drew second"));
 });
 
+test("a chat pinned on the computer is pinned on every device through the server, and keeps its time everywhere", async (t) => {
+  const h = await linked(t, localChat("chat-pin"));
+  const before = (await h.desktopStorage.getConversation("chat-pin"))!.updatedAt;
+  const machineBefore = (await until(() => h.machineStorage.getConversation("chat-pin"), (chat) => Boolean(chat)))!.updatedAt;
+  await h.desktopChat.setPinned({ conversationId: "chat-pin", pinned: true });
+  const server = await until(() => h.page("chat-pin"), (page) => page.conversation?.metadata?.pinned === true);
+  assert.equal(server.conversation.updatedAt, before, "the server keeps the chat's time");
+  const machine = await until(() => h.machineStorage.getConversation("chat-pin"), (chat) => chat?.metadata.pinned === true);
+  assert.equal(typeof machine!.metadata.pinnedAt, "string");
+  assert.equal(machine!.updatedAt, machineBefore, "a device that receives the pin keeps the chat's time");
+  const desktop = (await h.desktopStorage.listConversations()).find((summary) => summary.id === "chat-pin");
+  assert.deepEqual([desktop?.pinned, desktop?.updatedAt], [true, before], "the computer's own list keeps its time too");
+  await h.desktopChat.setPinned({ conversationId: "chat-pin", pinned: false });
+  const unpinned = await until(() => h.machineStorage.getConversation("chat-pin"), (chat) => chat?.metadata.pinned === undefined && chat?.metadata.pinnedAt === undefined);
+  assert.equal(unpinned!.updatedAt, machineBefore);
+});
+
+test("a chat's view switched on the computer reaches the server and every device as a change of the chat, and keeps its time everywhere", async (t) => {
+  const base = localChat("chat-view");
+  // The server names as a chat's main session only a member with its role.
+  const main = { ...desk, roleConfigId: "main-session" };
+  const h = await linked(t, { ...base, metadata: { ...base.metadata, participants: [main, remote], mainSessionParticipantId: desk.id, chatView: "sessions" } });
+  const server0 = await until(() => h.page("chat-view"), (page) => page.conversation?.metadata?.chatView === "sessions");
+  assert.equal(server0.conversation.metadata.mainSessionParticipantId, desk.id, "the main session is the chat's own, shared");
+  const before = (await h.desktopStorage.getConversation("chat-view"))!.updatedAt;
+  const machineBefore = (await until(() => h.machineStorage.getConversation("chat-view"), (chat) => chat?.metadata.chatView === "sessions"))!.updatedAt;
+  await h.desktopChat.setChatView({ conversationId: "chat-view", view: "classic" });
+  const server = await until(() => h.page("chat-view"), (page) => page.conversation?.metadata?.chatView === "classic");
+  assert.equal(server.conversation.updatedAt, before, "the server keeps the chat's time");
+  const machine = await until(() => h.machineStorage.getConversation("chat-view"), (chat) => chat?.metadata.chatView === "classic");
+  assert.equal(machine!.updatedAt, machineBefore, "a device that receives the view keeps the chat's time");
+  assert.equal(machine!.metadata.mainSessionParticipantId, desk.id);
+  const listed = (await h.desktopStorage.listConversations()).find((summary) => summary.id === "chat-view");
+  assert.equal(listed?.updatedAt, before, "the computer's own list keeps its time too");
+});
+
+test("a sessions-view chat opened on the computer moves its classic-rights members into their CLI's own mode once: the server and the machine's copy have it, marked", async (t) => {
+  const base = localChat("chat-own-modes");
+  const main = { ...desk, roleConfigId: "main-session", permissions: { ...normalizeChatAgentPermissions(desk.permissions), cliApprovals: true as const } };
+  const h = await linked(t, { ...base, metadata: { ...base.metadata, participants: [main, remote], mainSessionParticipantId: desk.id, chatView: "sessions" } });
+  const opened = (await h.desktopStorage.getConversation("chat-own-modes"))!;
+  await h.desktopChat.hydrateContextUsage(opened);
+  const ownMode = (participants: unknown): boolean => normalizeChatAgentPermissions((participants as ChatParticipant[] | undefined)?.find((member) => member.id === remote.id)?.permissions).cliApprovals === true;
+  const server = await until(() => h.page("chat-own-modes"), (page) => ownMode(page.conversation?.metadata?.participants));
+  assert.equal(typeof server.conversation.metadata.cliModesConvertedAt, "string", "the chat is marked, on the server");
+  const machine = await until(() => h.machineStorage.getConversation("chat-own-modes"), (chat) => ownMode(chat?.metadata.participants));
+  assert.equal(machine!.metadata.cliModesConvertedAt, server.conversation.metadata.cliModesConvertedAt, "and on the machine's copy");
+});
+
+test("an unpin made while a member's turn holds an older copy of the chat stays unpinned, here and on the server", async (t) => {
+  const h = await linked(t, localChat("chat-pin-run"));
+  await h.desktopChat.setPinned({ conversationId: "chat-pin-run", pinned: true });
+  await until(() => h.page("chat-pin-run"), (page) => page.conversation?.metadata?.pinned === true);
+  // A long-running flow read the chat while it was pinned...
+  const stale = (await h.desktopStorage.getConversation("chat-pin-run"))!;
+  assert.equal(stale.metadata.pinned, true);
+  // ...the User unpins meanwhile...
+  await h.desktopChat.setPinned({ conversationId: "chat-pin-run", pinned: false });
+  await until(() => h.page("chat-pin-run"), (page) => page.conversation?.metadata?.pinned === undefined);
+  // ...and the flow saves its copy.
+  const internals = chatParts(h.desktopChat).store as unknown as { withChatMutation(conversation: unknown, mutate: () => Promise<void>): Promise<void>; saveConversation(conversation: unknown): Promise<void> };
+  await internals.withChatMutation(stale, async () => {
+    stale.updatedAt = new Date().toISOString();
+    await internals.saveConversation(stale);
+  });
+  assert.equal((await h.desktopStorage.getConversation("chat-pin-run"))!.metadata.pinned, undefined, "not pinned again here");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal((await h.page("chat-pin-run")).conversation.metadata.pinned, undefined, "nor on the server");
+});
+
 test("a chat deleted on the computer is deleted on the machine too, through the server, with its members' sessions there closed", async (t) => {
   const h = await linked(t, localChat("chat-g"));
   await h.desktopChat.setArchived({ conversationId: "chat-g", archived: true } as never);
@@ -426,7 +524,7 @@ async function ownPictureFolders(t: test.TestContext, h: Awaited<ReturnType<type
   const root = await mkdtemp(path.join(tmpdir(), "accord-pictures-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   for (const [chat, device] of [[h.desktopChat, "desktop"], [h.machineChat, "machine"]] as const) {
-    (chat as unknown as { attachmentPath(conversationId: string, storageKey: string): string }).attachmentPath =
+    (chatParts(chat).attachments as unknown as { attachmentPath(conversationId: string, storageKey: string): string }).attachmentPath =
       (conversationId, storageKey) => path.join(root, device, conversationId, storageKey);
   }
   return root;
@@ -454,7 +552,7 @@ function watchPictureOrder(t: test.TestContext, h: Awaited<ReturnType<typeof set
 }
 
 const persistPicture = (chat: ChatService, conversationId: string, bytes: Buffer) =>
-  (chat as unknown as { persistChatImageAttachment(id: string, input: { bytes: Buffer; filename?: string }, index: number): Promise<{ attachment: ChatImageAttachment }> })
+  (chatParts(chat).attachments as unknown as { persistChatImageAttachment(id: string, input: { bytes: Buffer; filename?: string }, index: number): Promise<{ attachment: ChatImageAttachment }> })
     .persistChatImageAttachment(conversationId, { bytes, filename: "mockup.png" }, 0);
 
 test("a picture a machine member sends goes up to the User's server before its message, and the computer opens it from there", async (t) => {
@@ -612,6 +710,153 @@ for (const where of ["machine", "desktop"] as const) {
 }
 
 for (const where of ["machine", "desktop"] as const) {
+  test(`a ${where} member's posts during its turn go into its running reply on the server and the computer, in order, and need no note`, async (t) => {
+    // The User, 2026-11-20: what a member writes during its turn belongs in
+    // its reply, as in the CLI, so the reply stays the last thing it wrote.
+    const id = `chat-posts-${where}`;
+    const h = await linked(t, localChat(id));
+    const member = where === "machine" ? remote : desk;
+    const control = where === "machine" ? h.machineControl : h.desktopControl;
+    const chat = where === "machine" ? h.machineChat : h.desktopChat;
+    const storage = where === "machine" ? h.machineStorage : h.desktopStorage;
+    control.hold = true;
+    await h.desktopChat.sendMessage({ conversationId: id, content: `@${member.handle} fix the button` } as never);
+    await until(async () => control.releases.length, (count) => count === 1);
+    const running = await until(() => storage.getConversation(id), (current) => Boolean(current?.messages.some((message) =>
+      message.participantId === member.id && message.status === "pending" && !message.metadata?.serverPlaceholder)));
+    const pending = running!.messages.find((message) => message.participantId === member.id && message.status === "pending" && !message.metadata?.serverPlaceholder)!;
+    const actor = {
+      conversationId: id, participantId: member.id, roleConfigId: member.roleConfigId, roleConfigVersion: 1, capabilities: [],
+      runId: pending.metadata?.runId, runPermissions: normalizeChatAgentPermissions(defaultChatAgentPermissions())
+    } as never;
+    const first = await chat.sendChatMessageFromTool(actor, { content: "Found the cause." });
+    const second = await chat.sendChatMessageFromTool(actor, { content: "Fixing it now." });
+    assert.deepEqual([first.messageId, second.messageId], [pending.id, pending.id]);
+    // The server holds them in the reply while the turn runs.
+    const live = await until(() => h.page(id), (page) => (page.messages.find((message) => message.id === pending.id)?.metadata?.interimPosts?.length ?? 0) === 2);
+    assert.equal(live.messages.find((message) => message.id === pending.id)!.status, "pending");
+    assert.equal(live.messages.filter((message) => message.role === "participant").length, 1, "no message of their own");
+    // And so does the computer.
+    await until(() => h.desktopStorage.getConversation(id), (current) =>
+      current?.messages.find((message) => message.id === pending.id)?.metadata?.interimPosts?.length === 2);
+    control.releases.splice(0).forEach((release) => release());
+    const page = await until(() => h.page(id), (current) => current.messages.some((message) => message.id === pending.id && message.status === "done"));
+    const reply = page.messages.find((message) => message.id === pending.id)!;
+    assert.equal(reply.content, `${where} reply to @${member.handle} fix the button`);
+    assert.deepEqual(reply.metadata?.interimPosts?.map((post) => post.content), ["Found the cause.", "Fixing it now."], "kept, in order, by the turn's end");
+    assert.equal(page.messages.at(-1)?.id, reply.id, "the reply is the last message");
+    assert.equal(page.messages.some(isFinishedNote), false, "nothing came below it: no note");
+    const shown = await until(() => h.desktopStorage.getConversation(id), (current) =>
+      current?.messages.find((message) => message.id === pending.id)?.status === "done");
+    assert.deepEqual(shown!.messages.find((message) => message.id === pending.id)!.metadata?.interimPosts?.map((post) => post.content),
+      ["Found the cause.", "Fixing it now."], "the computer shows them in the finished reply");
+  });
+}
+
+test("a picture a machine member posts during its turn goes into its running reply, up to the server before the reply's update, and the computer opens it", async (t) => {
+  const project = await mkdtemp(path.join(tmpdir(), "accord-post-picture-"));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  const bytes = pictureBytes(300_000);
+  await writeFile(path.join(project, "shot.png"), bytes);
+  const id = "chat-post-picture";
+  const h = await linked(t, localChat(id, { repoPath: project }));
+  await ownPictureFolders(t, h);
+  h.desktopChat.setHubBlobReader((reference) => h.desktopHub.downloadBytes(reference));
+  await until(() => h.machineStorage.getConversation(id), (chat) => chat?.repoPath === project);
+  // Each reply update is checked, as it is written, for whether the server holds its posts' pictures.
+  const seen: boolean[] = [];
+  const original = HubClient.prototype.writeOps;
+  HubClient.prototype.writeOps = async function (this: HubClient, ops: Parameters<HubClient["writeOps"]>[0]) {
+    for (const op of ops) {
+      if (op.kind !== "message.update") continue;
+      for (const attachment of op.message.metadata?.imageAttachments ?? []) {
+        if (attachment.hubBlob) seen.push(await h.hubStorage.deviceEventBlobs().verify(attachment.hubBlob).catch(() => false));
+      }
+    }
+    return original.call(this, ops);
+  };
+  t.after(() => { HubClient.prototype.writeOps = original; });
+  h.machineControl.hold = true;
+  await h.desktopChat.sendMessage({ conversationId: id, content: "@drew show me" } as never);
+  await until(async () => h.machineControl.releases.length, (count) => count === 1);
+  const running = await until(() => h.machineStorage.getConversation(id), (current) => Boolean(current?.messages.some((message) => message.participantId === remote.id && message.status === "pending")));
+  const pending = running!.messages.find((message) => message.participantId === remote.id && message.status === "pending")!;
+  const sent = await h.machineChat.sendChatMessageFromTool({
+    conversationId: id, participantId: remote.id, roleConfigId: remote.roleConfigId, roleConfigVersion: 1, capabilities: [], runId: pending.metadata?.runId,
+    runPermissions: normalizeChatAgentPermissions({ ...defaultChatAgentPermissions(), repoRead: true })
+  } as never, { content: "Here it is.", attachments: [{ kind: "image", sourcePath: "shot.png" }] });
+  assert.equal(sent.messageId, pending.id, "in the running reply");
+  const page = await until(() => h.page(id), (current) => Boolean(current.messages.find((message) => message.id === pending.id)?.metadata?.imageAttachments?.length));
+  const reply = page.messages.find((message) => message.id === pending.id)!;
+  const named = reply.metadata!.imageAttachments![0];
+  assert.deepEqual(reply.metadata?.interimPosts?.[0].attachmentIds, [named.id], "the post names its picture");
+  assert.ok(isDeviceEventBlobReference(named.hubBlob));
+  assert.ok(seen.length > 0 && seen.every(Boolean), `the server held the picture whenever the reply named it: ${JSON.stringify(seen)}`);
+  await until(() => h.desktopStorage.getConversation(id), (chat) => Boolean(chat?.messages.find((message) => message.id === pending.id)?.metadata?.imageAttachments?.length));
+  const read = await h.desktopChat.readChatAttachment({ conversationId: id, attachmentId: named.id });
+  assert.ok(Buffer.from(read.dataBase64, "base64").equals(bytes), "the computer opens the post's picture");
+  h.machineControl.releases.splice(0).forEach((release) => release());
+  await until(() => h.page(id), (current) => current.messages.some((message) => message.id === pending.id && message.status === "done"));
+});
+
+test("the cross on the pinned Accord leaves one line at the end of the chat on the server; the chat keeps its time and members never read it", async (t) => {
+  // The User, 2026-11-16: closing the Accord folds it into a line, placed last
+  // in the chat as it stood then, the same on every device.
+  const id = "chat-accord-line";
+  const h = await linked(t, localChat(id));
+  await h.desktopChat.sendMessage({ conversationId: id, content: "@taylor hello" } as never);
+  const before = await until(() => h.page(id), (page) =>
+    page.messages.some((message) => message.role === "participant" && message.status === "done") &&
+    page.turns.some((turn) => turn.state === "finished"));
+  const lastBefore = before.messages.at(-1)!.id;
+  const chatTime = before.conversation.updatedAt;
+  // The computer's own time for the chat, once it holds what the server has.
+  const settled = await until(() => h.desktopStorage.getConversation(id), (current) =>
+    current?.messages.at(-1)?.id === lastBefore && typeof current.messages.at(-1)?.metadata?.serverSeq === "number");
+  const deskTime = settled!.updatedAt;
+  // The chat's message stands in for an Accord's launch: the server takes a
+  // line only for an Accord of the chat.
+  const launchId = before.messages.find((message) => message.role === "user")!.id;
+  const isLine = (message: ChatMessage) => accordClosedLaunchId(message) === launchId;
+  await h.desktopChat.closeAccordCard({ conversationId: id, launchMessageId: launchId, title: "  Ship\nor wait " });
+  assert.deepEqual((await h.desktopStorage.getConversation(id))!.metadata.accordClosedLaunchIds, [launchId],
+    "recorded by the computer's own save, before the server answers");
+  // Closed again (a second press, another window): still one line.
+  await h.desktopChat.closeAccordCard({ conversationId: id, launchMessageId: launchId, title: "Ship or wait" });
+  await h.desktopChat.closeAccordCard({ conversationId: id, launchMessageId: "  " });
+  const page = await until(() => h.page(id), (current) => current.messages.some(isLine));
+  const line = page.messages.find(isLine)!;
+  assert.equal(page.messages.at(-1)?.id, line.id, "the line is the last message");
+  assert.equal(page.messages.at(-2)?.id, lastBefore, "right after what was last when she pressed the cross");
+  assert.equal(page.messages.filter((message) => accordClosedLaunchId(message)).length, 1, "one line per Accord");
+  assert.equal(line.role, "system");
+  assert.equal(line.content, "Accord folded: Ship or wait");
+  assert.equal(line.metadata?.appMessageSource, ACCORD_CLOSED_SOURCE);
+  assert.equal(page.conversation.updatedAt, chatTime, "the server keeps the chat's place in her list");
+  const held = await until(() => h.desktopStorage.getConversation(id), (current) =>
+    Boolean(current?.messages.some((message) => isLine(message) && typeof message.metadata?.serverSeq === "number")));
+  assert.equal(held!.updatedAt, deskTime, "and so does the computer, also after the server's copy came back");
+  assert.equal(held!.messages.filter((message) => accordClosedLaunchId(message)).length, 1);
+  assert.deepEqual(held!.metadata.accordClosedLaunchIds, [launchId], "the computer's record over the whole chat");
+  // A line for an Accord the chat does not have: the server refuses it, and
+  // the computer marks it so (it draws nothing; the card stays pinned).
+  await h.desktopChat.closeAccordCard({ conversationId: id, launchMessageId: "no-such-launch", title: "Other" });
+  const refused = await until(() => h.desktopStorage.getConversation(id), (current) =>
+    Boolean(current?.messages.some((message) => accordClosedLaunchId(message) === "no-such-launch" && message.metadata?.serverRejected)));
+  assert.match(String(refused!.messages.find((message) => accordClosedLaunchId(message) === "no-such-launch")!.metadata?.serverRejected), /no such Accord/);
+  assert.deepEqual(accordRefusedLines(refused!.messages), ["no-such-launch"]);
+  assert.deepEqual(refused!.metadata.accordClosedLaunchIds, [launchId], "a refused line is not recorded");
+  assert.ok(!(await h.page(id)).messages.some((message) => accordClosedLaunchId(message) === "no-such-launch"), "not on the server");
+  // The machine keeps the server's copy too; its members do not read it.
+  await until(() => h.machineStorage.getConversation(id), (current) => Boolean(current?.messages.some(isLine)));
+  for (const [chat, member] of [[h.desktopChat, desk], [h.machineChat, remote]] as const) {
+    const read = await chat.readChatMessagesForTool({ conversationId: id, participantId: member.id } as never, { limit: 50 });
+    assert.ok((read.messages as Array<{ id: string }>).some((message) => message.id === lastBefore), "members read the chat");
+    assert.ok(!(read.messages as Array<{ id: string }>).some((message) => message.id === line.id), "but not the line");
+  }
+});
+
+for (const where of ["machine", "desktop"] as const) {
   test(`a ${where} member's reply that is last when its turn ends leaves no note`, async (t) => {
     const id = `chat-no-note-${where}`;
     const member = where === "machine" ? remote : desk;
@@ -628,3 +873,67 @@ for (const where of ["machine", "desktop"] as const) {
     assert.equal(held!.messages.filter(isFinishedNote).length, 0);
   });
 }
+
+test("a cloud member's reply that failed here before its turn started stays where it was written, so its later replies count as its newest", async (t) => {
+  // A cloud member whose machine is chosen when it is first asked, as the
+  // User's was: the first time, her AWS instance was stopped.
+  const cloudy: ChatParticipant = { ...remote, homeMachineId: undefined, cloudRun: {} } as ChatParticipant;
+  const h = await linked(t, localChat("chat-failed-start", { metadata: { participants: [desk, cloudy], participantSessions: [], running: false, warnings: [] } as never }));
+  let attempts = 0;
+  h.desktopChat.setCloudRunPreparation(async () => {
+    attempts += 1;
+    if (attempts === 1) throw new Error("Start your AWS instance in Settings → AWS, then select Cloud run again.");
+    return "box";
+  });
+  await h.desktopChat.sendMessage({ conversationId: "chat-failed-start", content: "@drew first" } as never);
+  const failed = await until(() => h.desktopStorage.getConversation("chat-failed-start"), (chat) =>
+    Boolean(chat?.messages.some((message) => message.participantId === cloudy.id && message.status === "error")));
+  const failure = failed!.messages.find((message) => message.participantId === cloudy.id && message.status === "error")!;
+  assert.match(failure.content, /Start your AWS instance/);
+  assert.equal(failure.metadata?.serverSeq, undefined, "only this computer has it");
+  // Its machine is ready now: it answers the next messages.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await h.desktopChat.sendMessage({ conversationId: "chat-failed-start", content: "@drew second" } as never);
+  const answered = await until(() => h.desktopStorage.getConversation("chat-failed-start"), (chat) =>
+    Boolean(chat?.messages.some((message) => message.participantId === cloudy.id && message.status === "done" && message.content === "machine reply to @drew second")) &&
+    !chat!.messages.some((message) => message.status === "pending"));
+  const ids = answered!.messages.map((message) => message.id);
+  const second = answered!.messages.find((message) => message.role === "user" && message.content === "@drew second")!;
+  assert.ok(ids.includes(failure.id), "the failed bubble is kept, as a local member's is");
+  assert.ok(ids.indexOf(failure.id) < ids.indexOf(second.id), `the failed bubble stays before the later message: ${JSON.stringify(answered!.messages.map((message) => [message.role, message.content.slice(0, 30), message.status]))}`);
+  const lastOfMember = [...answered!.messages].reverse().find((message) => message.participantId === cloudy.id && message.status !== "pending")!;
+  assert.equal(lastOfMember.status, "done", "its newest reply is the one that went fine");
+  assert.notEqual(buildChatParticipantStatusMap(answered!).get(cloudy.id), "error", "so it does not show Error");
+});
+
+test("a fork's line a machine writes during its member's turn reaches the server and the computer once, and is not written again when said again on a later turn", async (t) => {
+  // Fork to new chat and a delegated fork say what became of the copy as a
+  // line in the chat (ChatForks.postForkNotice) as well as a chat warning:
+  // a warning stays on the device that raised it, here the machine.
+  const notice = "@drew could not start from a copy of @main's session, so it started a clean session from the saved chat context.";
+  const h = await linked(t, localChat("chat-fork-line"));
+  const { participantTurn, forks } = chatParts(h.machineChat);
+  const turn = participantTurn.runParticipantTurn.bind(participantTurn);
+  participantTurn.runParticipantTurn = async (conversation: Conversation, participant: ChatParticipant, ...rest: unknown[]): Promise<ChatMessage[]> => {
+    // Twice, as a turn handed over again after a restart would say it.
+    forks.postForkNotice(conversation, participant, "started-clean", notice);
+    forks.postForkNotice(conversation, participant, "started-clean", notice);
+    return turn(conversation, participant, ...rest);
+  };
+  const lines = (messages: ChatMessage[] | undefined) => (messages ?? []).filter((message) => message.role === "system" && message.content === notice);
+  await h.desktopChat.sendMessage({ conversationId: "chat-fork-line", content: "@drew hello" } as never);
+  await until(() => h.page("chat-fork-line"), (page) => page.turns.some((item) => item.state === "finished") && lines(page.messages).length > 0);
+  await h.desktopChat.sendMessage({ conversationId: "chat-fork-line", content: "@drew again" } as never);
+  const page = await until(() => h.page("chat-fork-line"), (current) => current.turns.filter((item) => item.state === "finished").length === 2);
+  assert.equal(lines(page.messages).length, 1, "once on the server");
+  assert.equal(lines(page.messages)[0]!.metadata?.serverWriter, h.machineIdentity.originId, "written by the machine");
+  const desktop = await until(() => h.desktopStorage.getConversation("chat-fork-line"), (chat) => lines(chat?.messages).length > 0);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(lines((await h.desktopStorage.getConversation("chat-fork-line"))?.messages).length, 1, "once on the computer");
+  assert.equal(lines((await h.desktopStorage.getConversation("chat-fork-line"))?.messages)[0]!.id, `fork-notice-started-clean-${remote.id}`);
+  // The warning stays on the machine that ran the turn, as every warning does.
+  assert.deepEqual(((desktop?.metadata.warnings ?? []) as string[]).filter((warning) => warning === notice), [], "no warning on the computer");
+  await h.machineChat.settleChatSaves();
+  assert.deepEqual(((await h.machineStorage.getConversation("chat-fork-line"))?.metadata.warnings as string[] ?? []).filter((warning) => warning === notice), [notice]);
+  await until(async () => h.desktopChat.liveRunIds().length + h.machineChat.liveRunIds().length, (count) => count === 0);
+});

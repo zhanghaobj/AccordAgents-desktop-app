@@ -1,4 +1,4 @@
-import { Server, X } from "lucide-react";
+import { HardDrivesIcon, XIcon } from "@phosphor-icons/react";
 import { Button } from "@/components/ui/button";
 import { useMachineInactivityQuestions } from "./use-machine-inactivity";
 import { IconButton, Notice } from "../components/primitives";
@@ -15,6 +15,12 @@ export function AppNotices(props: {
   warnings: WarningNoticeEntry[];
   warningScope: string;
   conversationId?: string;
+  /** Shown once per installation: reports are sent and can be turned off. */
+  crashReportsNotice: boolean;
+  onDismissCrashReportsNotice: () => void;
+  onOpenCrashReportsSetting: () => void;
+  /** How the open chat's view words a notice (warningNoticeEntries). */
+  noticeText?: (text: string) => string;
   setError: (value: string | undefined) => void;
   setWarnings: React.Dispatch<React.SetStateAction<string[]>>;
   setDismissedWarningKeysByScope: React.Dispatch<React.SetStateAction<DismissedWarningMap>>;
@@ -44,7 +50,7 @@ export function AppNotices(props: {
   }
 
   const machineQuestions = machineInactivity.questions;
-  if (!props.error && props.warnings.length === 0 && machineQuestions.length === 0) {
+  if (!props.error && props.warnings.length === 0 && machineQuestions.length === 0 && !props.crashReportsNotice) {
     return null;
   }
 
@@ -70,9 +76,28 @@ export function AppNotices(props: {
           <Notice
             tone="error"
             role="alert"
-            action={<IconButton label="Dismiss error" icon={X} size="xs" onClick={() => props.setError(undefined)} />}
+            action={<IconButton label="Dismiss error" icon={XIcon} size="xs" onClick={() => props.setError(undefined)} />}
           >
-            {displayNoticeText(props.error)}
+            {props.noticeText ? props.noticeText(displayNoticeText(props.error)) : displayNoticeText(props.error)}
+          </Notice>
+        </div>
+      )}
+      {props.crashReportsNotice && (
+        <div className="app-notice-card" data-testid="crash-reports-notice">
+          <Notice tone="info" title="Error reports and usage statistics are on">
+            <p>
+              AccordAgents sends them with a random ID of this installation. You can turn this off in Settings → General.
+            </p>
+            <div className="app-notice-actions">
+              <Button type="button" variant="outline" size="sm" data-testid="crash-reports-notice-settings"
+                onClick={props.onOpenCrashReportsSetting}>
+                Open Settings
+              </Button>
+              <Button type="button" variant="outline" size="sm" data-testid="crash-reports-notice-ok"
+                onClick={props.onDismissCrashReportsNotice}>
+                OK
+              </Button>
+            </div>
           </Notice>
         </div>
       )}
@@ -80,7 +105,7 @@ export function AppNotices(props: {
         <div className="app-notice-card" key={`machine-inactive:${question.machineId}`} data-testid="machine-inactivity-question">
           <Notice
             tone="info"
-            icon={Server}
+            icon={HardDrivesIcon}
             title={`Is ${question.name} still in use?`}
           >
             <p>
@@ -107,7 +132,7 @@ export function AppNotices(props: {
             action={
               <IconButton
                 label="Dismiss warning"
-                icon={X}
+                icon={XIcon}
                 size="xs"
                 onClick={() => dismissWarnings([warning.key])}
               />

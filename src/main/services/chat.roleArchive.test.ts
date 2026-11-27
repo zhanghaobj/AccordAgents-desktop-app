@@ -7,7 +7,7 @@ import {
 import { CHAT_AUTO_WATCH_WAKE_LIMIT_DEFAULT } from "../../shared/chatAutoWatch";
 import { DEFAULT_CHAT_PROMPT_CONTEXT } from "../../shared/chatPromptContext";
 import { EMPTY_MOBILE_CONTROL_SETTINGS } from "../../shared/mobilePairing";
-import { ChatService } from "./chat";
+import { AgentEnvironment } from "./chat/host/agentEnvironment";
 import type { AppSettings, ChatParticipant, ChatRoleConfig } from "../../shared/types";
 
 function role(over: Partial<ChatRoleConfig> & { id: string }): ChatRoleConfig {
@@ -21,16 +21,15 @@ function role(over: Partial<ChatRoleConfig> & { id: string }): ChatRoleConfig {
   };
 }
 
-// Build a ChatService without its constructor; only role resolution is exercised,
-// which depends solely on this.settings.getPublicSettings plus prototype helpers.
+// Only role resolution is exercised, which reads the settings' roles alone.
 function chatServiceWithRoles(roles: ChatRoleConfig[]) {
-  const service = Object.create(ChatService.prototype) as any;
-  service.settings = {
+  const settings = {
     async getPublicSettings(): Promise<AppSettings> {
       return {
         roundLimitDefault: 1,
         betaUpdates: false,
         crashReports: true,
+        crashReportsNotice: false,
         cliAgentRunTimeoutMs: 1,
         chatAutoWatchWakeLimit: CHAT_AUTO_WATCH_WAKE_LIMIT_DEFAULT,
         chatParticipantRequestMaxDepth: CHAT_PARTICIPANT_REQUEST_MAX_DEPTH_DEFAULT,
@@ -58,7 +57,7 @@ function chatServiceWithRoles(roles: ChatRoleConfig[]) {
       };
     }
   };
-  return service;
+  return new AgentEnvironment({} as never, { settings } as never);
 }
 
 function participant(roleConfigId: string): ChatParticipant {

@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import type { AgentDetectionRequest } from "../../shared/types";
 import {
   buildChatActivityItemsForConversationUpdate,
+  knownSessionsTitles,
   mergeChatActivityItems,
   preservedRecentChatActivityItems
 } from "../../shared/chatActivity";
@@ -37,6 +38,14 @@ export function useAppEffects(
   refreshActivity: () => Promise<void>
 ): void {
   const deletedConversationIds = useRef(new Set<string>());
+  // Each listed chat's time as the list last had it: an update that leaves it
+  // where it was (a pin, here or from another device) is no news in the chat,
+  // whether or not the chat was ever opened here. A save is announced before
+  // a list read could see it, so news always moves the time first.
+  const listedUpdatedAt = useRef(new Map<string, string>());
+  useEffect(() => {
+    listedUpdatedAt.current = new Map(state.summaries.map((summary) => [summary.id, summary.updatedAt]));
+  }, [state.summaries]);
 
   useEffect(() => window.consensus.onConversationDeleted(conversationId => {
     deletedConversationIds.current.add(conversationId);
@@ -150,6 +159,8 @@ export function useAppEffects(
   useEffect(() => {
     return window.consensus.onConversationUpdated((update) => {
       if (deletedConversationIds.current.has(update.id)) return;
+      const listedAt = listedUpdatedAt.current.get(update.id);
+      const timeMoved = listedAt === undefined || conversationTimeValue(update.updatedAt) > conversationTimeValue(listedAt);
       const updatedConversation = conversationFromUpdate(update);
       const archived = update.archived === true || update.metadata.archived === true;
       state.activityRevisionByConversationRef.current = {
@@ -185,16 +196,19 @@ export function useAppEffects(
         // there, unread state clears only through the explicit "Mark read" action.
         const timelineVisible = conversationTimelineVisibleNow(state);
         const viewedLive = isActive && matchesCurrentSnapshot && timelineVisible;
-        const activityItems = activityItemsWithStoredPreferences(
-          state,
-          buildChatActivityItemsForConversationUpdate(updated, {
-            lastViewedAt: state.lastViewedAtRef.current[update.id],
-            treatAsViewed: viewedLive,
-            preferences: state.activityItemPreferencesRef.current
-          })
-        );
         const knownMessageIds = new Set(updated.messages.map((message) => message.id));
         state.setActivityItems((activityCurrent) => {
+          // A delta carries the newest window only: members whose task is
+          // older keep the task title the rows already show (sessions view).
+          const activityItems = activityItemsWithStoredPreferences(
+            state,
+            buildChatActivityItemsForConversationUpdate(updated, {
+              lastViewedAt: state.lastViewedAtRef.current[update.id],
+              treatAsViewed: viewedLive,
+              preferences: state.activityItemPreferencesRef.current,
+              knownTitles: knownSessionsTitles(activityCurrent, update.id)
+            })
+          );
           const preservedReadItems = preservedRecentChatActivityItems(activityCurrent, update.id, {
             archived,
             treatAsRead: isActive && timelineVisible
@@ -209,7 +223,7 @@ export function useAppEffects(
           });
         });
         if (!canReplace) {
-          if (!isActive) {
+          if (!isActive && timeMoved) {
             const lastViewed = state.lastViewedAtRef.current[update.id];
             if (!lastViewed || conversationTimeValue(update.updatedAt) > conversationTimeValue(lastViewed)) {
               state.setUnreadConversationIds((prev) => {

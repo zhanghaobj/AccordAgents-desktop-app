@@ -49,8 +49,9 @@ same feedback as a member running on your computer.
 - **Reach other model vendors through the same CLIs.** Settings → General →
   **Add provider** binds a CLI to a vendor endpoint with your own API key:
   Claude Code reaches Anthropic API, Moonshot Kimi, MiniMax, or DeepSeek; Codex
-  reaches OpenAI API; either reaches Z.ai GLM or a custom endpoint. Members on
-  an added provider run on this computer only.
+  reaches OpenAI API; either reaches Z.ai GLM or a custom endpoint; Antigravity
+  reaches the Google Gemini API. Members on an added provider run on this
+  computer only.
 - **Keep the outcome, not just the transcript.** Artifacts are chat-scoped
   documents with versions, drafts, diffs, and signatures. *Start an Accord*
   from the composer runs a facilitated agreement: independent drafts, one
@@ -168,7 +169,7 @@ the npm scripts directly: `npm run dev`, `npm run build`, `npm start`,
   OS sandbox and Claude Code under its native permission modes; Antigravity has
   no OS-enforced sandbox, so its read-only mode is best effort.
 - **Add provider** (Settings → General) adds a vendor endpoint reached through
-  Claude Code or Codex. API keys are stored encrypted, never shown to the UI
+  Claude Code, Codex or Antigravity. API keys are stored encrypted, never shown to the UI
   again, and passed only to the CLI process that uses them.
 - **Your server** (Settings → General) creates a small Lightsail server in your
   AWS account (about $5 a month) from one setup command. The phone app and
@@ -221,26 +222,47 @@ the npm scripts directly: `npm run dev`, `npm run build`, `npm start`,
   before.
 - Cloud run mirrors the selected project and a snapshot of your settings
   (including environment values you configured) to your own instance.
-- Crash and usage reports are on by default, also when running from source:
-  the desktop app sends error reports and anonymous usage counts to Sentry:
+- Crash and usage reports are on by default, also when running from source;
+  the app says so in a notice until you close it. The desktop app sends error
+  reports and usage statistics to Sentry, each with a random ID made for the
+  installation and kept on your computer, so records of one installation can
+  be tied together. The statistics are
   active installs (the release name ends in `+mac`, `+win` or `+linux`), and
   once per installation each first step it reaches (first launch, a CLI ready
   with which of Claude Code, Codex and Antigravity are ready, first chat,
   first reply, members of two provider families you added to one chat, first
-  member request, first Accord started and signed, first cloud machine), and
+  member request, first Accord started and signed, first cloud machine),
+  the first use of each feature (a role of your own, a member with a role
+  you chose, members with different roles in one chat, a behavior rule, a
+  document, a scheduled task, a memory note, a paired phone, the terminal,
+  dictation, a file preview, a connector sign-in, urgent alerts, a skill),
+  once a week the number of members, roles and roles of your own (in
+  ranges; only the app's own role ids are named, never a role you made), and
   each provider family it first uses (`claude-code`, `codex`, `antigravity`,
-  `glm`, `kimi`, `minimax`, `deepseek`, `anthropic-api`, `openai-api`, or
-  `custom` for any endpoint of your own), with the system, the system
+  `glm`, `kimi`, `minimax`, `deepseek`, `anthropic-api`, `openai-api`,
+  `gemini-api`, or `custom` for any endpoint of your own), with the system, the system
   language (`zh-CN`) and the app version. These are Sentry logs with fixed
   names and values only, never messages, code, file names, model names,
   handles or keys, and nothing done while reports are off is sent later.
-  Before sending an error report, it masks file paths, links, email
+  An error report holds the error (its text and where in the app's code it
+  happened), what the app did just before (its window events, the method and
+  status of its requests, names of the programs it started), the app's name
+  and version and the system's name and version. It holds no hardware,
+  memory or screen details, no sleep, battery, display, accessibility or
+  network certificate events, no time zone or language, and it tells
+  Sentry not to look up a place from your connection's address, which is not
+  stored. Before sending one, the app masks file paths, links, email
   addresses, and anything that looks like a secret or token, and cuts error
   text to 300 characters; no screenshots, local variables, console output, or
-  crash dumps are sent. Turn them off in Settings → General → **Crash and
+  crash dumps are sent. Turn reports off in Settings → General → **Crash and
   usage reports** (turning them back on applies at the next start), or start
   the app with `ACCORDAGENTS_CRASH_REPORTS=0`. The phone app sends no crash
-  reports.
+  reports. Every record also says whether it comes from one of the team's own
+  computers (`team_device`), so those can be left out of the numbers; a build
+  that is not a release says so by itself, and a team computer is marked with
+  an empty `team-device` file in the app's data folder (on macOS
+  `touch ~/Library/Application\ Support/AccordAgents/team-device`) or
+  `ACCORDAGENTS_TEAM_DEVICE=1`.
 - Diagnostic logs (progress events and raw CLI output) are written to
   `userData/debug-logs/<date>.jsonl` when running unpackaged; force them on or
   off with `ACCORD_AGENTS_DEBUG_LOGS=1` / `=0`. The CLI readiness probe logs

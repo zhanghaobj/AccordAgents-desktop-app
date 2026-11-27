@@ -1,8 +1,9 @@
 import type { ReactNode } from "react";
-import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { CopyButton } from "../primitives";
+import { Spinner } from "@/components/ui/spinner";
+import { Delayed } from "@/components/ui/delayed";
 
 /**
  * The one dialog shape of the AWS page: a title, what happens in plain words,
@@ -21,12 +22,28 @@ export function AwsDialog(props: {
   /** False for a dialog only its own buttons may close: Escape and a click
    *  beside it do nothing, so coming back from the browser cannot cancel. */
   dismissible?: boolean;
+  /** More classes for the dialog (its own layout on top of the shared shape). */
+  className?: string;
+  /** The element to focus when it opens (the field to fill), instead of its
+   *  first control. */
+  initialFocus?: () => HTMLElement | null | undefined;
   testId?: string;
   onClose: () => void;
 }): JSX.Element {
+  const { initialFocus } = props;
   return (
     <Dialog open={props.open} onOpenChange={(next) => { if (!next && !props.busy && props.dismissible !== false) props.onClose(); }}>
-      <DialogContent className={`gen-aws-dialog${props.wide ? " gen-aws-dialog-wide" : ""}`} data-testid={props.testId} showCloseButton={false}>
+      <DialogContent
+        className={`gen-aws-dialog${props.wide ? " gen-aws-dialog-wide" : ""}${props.className ? ` ${props.className}` : ""}`}
+        data-testid={props.testId}
+        showCloseButton={false}
+        onOpenAutoFocus={initialFocus ? (event) => {
+          const target = initialFocus();
+          if (!target) return;
+          event.preventDefault();
+          target.focus();
+        } : undefined}
+      >
         <DialogHeader>
           <DialogTitle>{props.title}</DialogTitle>
           <DialogDescription>{props.description}</DialogDescription>
@@ -47,6 +64,8 @@ export function AwsConfirmDialog(props: {
   title: string;
   description: ReactNode;
   confirmLabel: string;
+  /** The action removes something: its button says so in red. */
+  danger?: boolean;
   pending?: boolean;
   error?: string;
   testId?: string;
@@ -63,8 +82,8 @@ export function AwsConfirmDialog(props: {
       onClose={props.onClose}
       actions={<>
         <Button type="button" variant="outline" size="sm" disabled={props.pending} onClick={props.onClose}>Cancel</Button>
-        <Button type="button" size="sm" disabled={props.pending} data-testid={props.testId ? `${props.testId}-confirm` : undefined} onClick={props.onConfirm}>
-          {props.pending ? <Loader2 size={14} className="gen-aws-spinner" aria-hidden /> : null}
+        <Button type="button" variant={props.danger ? "destructive" : "default"} size="sm" disabled={props.pending} data-testid={props.testId ? `${props.testId}-confirm` : undefined} onClick={props.onConfirm}>
+          {props.pending ? <Delayed><Spinner size={14} /></Delayed> : null}
           {props.confirmLabel}
         </Button>
       </>}
@@ -89,5 +108,5 @@ export function AwsCommandBox(props: { command: string; error?: string; label: s
 
 /** A small spinner with words, for something the page is waiting on. */
 export function AwsWaiting(props: { children: ReactNode }): JSX.Element {
-  return <span className="gen-aws-waiting"><Loader2 size={13} className="gen-aws-spinner" aria-hidden />{props.children}</span>;
+  return <span className="gen-aws-waiting"><Spinner size={13} />{props.children}</span>;
 }

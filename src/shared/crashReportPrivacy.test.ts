@@ -10,7 +10,8 @@ import {
   scrubCrashReportEvent,
   scrubCrashReportText,
   scrubSerializedUsageLogs,
-  scrubUsageLog
+  scrubUsageLog,
+  type CrashReportEvent
 } from "./crashReportPrivacy";
 
 const HOME = "/Users/julia";
@@ -110,6 +111,21 @@ test("console and click breadcrumbs are dropped; network breadcrumbs keep no add
   );
 });
 
+test("the computer's own events are dropped and the app's window events stay", () => {
+  for (const message of ["powerMonitor.on-battery", "powerMonitor.suspend", "powerMonitor.lock-screen", "screen.display-added", "screen.display-metrics-changed",
+    "app.accessibility-support-changed", "app.gpu-info-update", "app.certificate-error", "app.select-client-certificate", "app.login"]) {
+    assert.equal(scrubCrashReportBreadcrumb({ category: "electron", message }), null, message);
+  }
+  assert.deepEqual(
+    scrubCrashReportBreadcrumb({ category: "electron", message: "app.browser-window-focus" }),
+    { category: "electron", message: "app.browser-window-focus" }
+  );
+  assert.deepEqual(
+    scrubCrashReportBreadcrumb({ category: "electron", message: "browser-window.unresponsive", data: { id: 1 } }),
+    { category: "electron", message: "browser-window.unresponsive", data: { id: 1 } }
+  );
+});
+
 test("fetch breadcrumbs lose the query string and fragment the SDK keeps apart from the URL", () => {
   assert.deepEqual(
     scrubCrashReportBreadcrumb({
@@ -159,13 +175,39 @@ test("an event keeps its shape but loses request data, extra objects and everyth
   assert.deepEqual(event.breadcrumbs, [{ category: "electron", message: "app.ready" }]);
   assert.equal("request" in event, false);
   assert.deepEqual(event.extra, { unhandledPromiseRejection: true, note: "see [path]" });
-  assert.deepEqual(event.user, { id: "install-1" });
+  assert.deepEqual(event.user, { id: "install-1", geo: {} });
   assert.deepEqual(event.tags, { kept: "yes", url: "[link]" });
   assert.deepEqual(event.contexts, {
     os: { name: "macOS", version: "26.6.2" },
-    minidump: { crashed_url: "[link]" },
     trace: { trace_id: "0123456789abcdef0123456789abcdef" }
   });
+});
+
+test("an error report keeps the app and the system, and nothing about the computer or where it is", () => {
+  // What the SDK fills in on macOS (Electron 31, SDK 7.20).
+  const event = scrubCrashReportEvent({
+    contexts: {
+      app: { app_name: "AccordAgents", app_version: "1.12.0", app_arch: "arm64", app_start_time: "2026-11-25T22:39:20.945Z", app_memory: 424951808, free_memory: 531677184 },
+      os: { name: "macOS", version: "26.6.2", build: "25G83", kernel_version: "25.6.0" },
+      device: { family: "Desktop", arch: "arm64", boot_time: "2026-10-11T10:28:01.362Z", cpu_description: "Apple M4 Pro", memory_size: 25769803776, processor_count: 12, screen_resolution: "3024x1964" },
+      gpu: { name: "Apple M4 Pro", vendor_id: "0x106b", active: true },
+      culture: { locale: "en-CY", timezone: "Asia/Nicosia" },
+      runtime: { name: "Electron", version: "31.7.7" },
+      chrome: { name: "Chrome", version: "126.0.6478.234" },
+      node: { name: "Node", version: "20.18.0" },
+      cloud_resource: {},
+      trace: { trace_id: "0123456789abcdef0123456789abcdef", span_id: "0123456789abcdef" }
+    },
+    user: { id: "install-1", geo: { city: "Nicosia", country_code: "CY" } }
+  });
+  assert.deepEqual(event.contexts, {
+    app: { app_name: "AccordAgents", app_version: "1.12.0" },
+    os: { name: "macOS", version: "26.6.2" },
+    trace: { trace_id: "0123456789abcdef0123456789abcdef", span_id: "0123456789abcdef" }
+  });
+  // An empty place, not no place: Sentry looks one up for an event without it.
+  assert.deepEqual(event.user, { id: "install-1", geo: {} });
+  assert.deepEqual(scrubCrashReportEvent<CrashReportEvent>({ message: "x" }).user, { geo: {} });
 });
 
 test("only usage signals leave as logs, with their known attributes only", () => {
@@ -180,6 +222,7 @@ test("only usage signals leave as logs, with their known attributes only", () =>
       locale: "zh-Hans-CN",
       provider_family: "custom",
       codex_ready: true,
+      team_device: true,
       "user.id": "6f1c1a52-6f3b-4d7a-9d55-3f1e0f6f2b10",
       "user.email": "julia@example.com",
       "user.name": "Julia",
@@ -203,6 +246,7 @@ test("only usage signals leave as logs, with their known attributes only", () =>
       locale: "zh-Hans-CN",
       provider_family: "custom",
       codex_ready: true,
+      team_device: true,
       "user.id": "6f1c1a52-6f3b-4d7a-9d55-3f1e0f6f2b10",
       "sentry.release": "AccordAgents@1.11.9-beta.1+mac",
       "sentry.environment": "beta",
@@ -211,7 +255,7 @@ test("only usage signals leave as logs, with their known attributes only", () =>
     }
   });
   // Values outside the known ones are dropped.
-  assert.deepEqual(scrubUsageLog({ level: "info", message: "first_chat", attributes: { milestone: "first_chat", locale: "/Users/julia", provider_family: "acme", os: "haiku", app_version: "dev build" } })?.attributes, { milestone: "first_chat" });
+  assert.deepEqual(scrubUsageLog({ level: "info", message: "first_chat", attributes: { milestone: "first_chat", locale: "/Users/julia", provider_family: "acme", os: "haiku", app_version: "dev build", team_device: "Julia's MacBook" } })?.attributes, { milestone: "first_chat" });
   // Any other log is dropped whole.
   assert.equal(scrubUsageLog({ level: "info", message: "Sending prompt to @taylor", attributes: {} }), null);
   assert.equal(scrubUsageLog({ level: "error", message: "first_chat", attributes: { milestone: "first_reply" } }), null);
@@ -230,6 +274,7 @@ test("logs about to be sent are checked again, whatever path they took", () => {
       install_cohort: { value: "new", type: "string" },
       os: { value: "mac", type: "string" },
       codex_ready: { value: true, type: "boolean" },
+      team_device: { value: false, type: "boolean" },
       "user.id": { value: "6f1c1a52-6f3b-4d7a-9d55-3f1e0f6f2b10", type: "string" },
       "sentry.release": { value: "AccordAgents@1.11.9+mac", type: "string" },
       "sentry.timestamp.sequence": { value: 0, type: "integer" },
@@ -247,9 +292,56 @@ test("logs about to be sent are checked again, whatever path they took", () => {
       install_cohort: { value: "new", type: "string" },
       os: { value: "mac", type: "string" },
       codex_ready: { value: true, type: "boolean" },
+      team_device: { value: false, type: "boolean" },
       "user.id": { value: "6f1c1a52-6f3b-4d7a-9d55-3f1e0f6f2b10", type: "string" },
       "sentry.release": { value: "AccordAgents@1.11.9+mac", type: "string" },
       "sentry.timestamp.sequence": { value: 0, type: "integer" }
     }
   }]);
+});
+
+test("a weekly snapshot leaves with its numbers, and a role the person made is never named", () => {
+  const base = { milestone: "weekly_snapshot", install_cohort: "existing", os: "mac", app_version: "1.11.9", locale: "en-US" };
+  const snapshot = {
+    ...base,
+    week: "2026-W47",
+    members_total: "3-5",
+    max_members_in_chat: "2",
+    chats_with_2plus_members: "1",
+    distinct_roles_in_use: 3,
+    custom_roles_count: 2,
+    builtin_roles_in_use: "product-designer,software-engineer",
+    chats_sessions_view_active: "3-5",
+    chats_classic_view_active: "0"
+  };
+  assert.deepEqual(scrubUsageLog({ level: "info", message: "weekly_snapshot", attributes: snapshot })?.attributes, snapshot);
+  const leaking = {
+    ...snapshot,
+    builtin_roles_in_use: "software-engineer,acme-sales-closer",
+    members_total: "7",
+    chats_sessions_view_active: 4,
+    chats_classic_view_active: "a few",
+    distinct_roles_in_use: 2.5,
+    custom_roles_count: -1,
+    week: "last week",
+    role_names: "Acme sales closer"
+  };
+  assert.deepEqual(scrubUsageLog({ level: "info", message: "weekly_snapshot", attributes: leaking })?.attributes, { ...base, max_members_in_chat: "2", chats_with_2plus_members: "1" });
+  assert.deepEqual(scrubSerializedUsageLogs([{ body: "weekly_snapshot", attributes: {
+    milestone: { value: "weekly_snapshot", type: "string" },
+    custom_roles_count: { value: 2, type: "integer" },
+    builtin_roles_in_use: { value: "my-secret-role", type: "string" }
+  } }]), [{ body: "weekly_snapshot", attributes: {
+    milestone: { value: "weekly_snapshot", type: "string" },
+    custom_roles_count: { value: 2, type: "integer" }
+  } }]);
+});
+
+test("snapshot numbers leave only on a weekly snapshot, and the role list cannot grow or repeat", () => {
+  const roles = (value: string) => scrubUsageLog({ level: "info", message: "weekly_snapshot", attributes: { milestone: "weekly_snapshot", builtin_roles_in_use: value } })?.attributes.builtin_roles_in_use;
+  assert.equal(roles("debugger,software-engineer"), "debugger,software-engineer");
+  assert.equal(roles("software-engineer,debugger"), undefined, "unsorted");
+  assert.equal(roles("debugger,debugger"), undefined, "repeated");
+  assert.equal(roles(Array(5000).fill("debugger").join(",")), undefined, "too long");
+  assert.deepEqual(scrubUsageLog({ level: "info", message: "first_chat", attributes: { milestone: "first_chat", week: "2026-W47", custom_roles_count: 3, builtin_roles_in_use: "debugger" } })?.attributes, { milestone: "first_chat" });
 });

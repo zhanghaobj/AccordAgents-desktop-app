@@ -8,14 +8,19 @@ import path from "node:path";
 import test from "node:test";
 import type { ParticipantConfig } from "../../shared/types";
 import { defaultChatAgentPermissions } from "../../shared/agentPermissions";
+import { GEMINI_API_KEY_SETTINGS, geminiApiKeyEnv } from "../../shared/cliProviderHosts";
+import { geminiModelId, savedModelId } from "../../shared/geminiModels";
 import {
   antigravityExpectProgram,
   antigravityInteractiveGoalAtPrompt,
   antigravityInteractivePermissionPrompt,
   CliAgentRunner,
+  agyModelsInvocation,
   geminiMcpProxyLaunchArgs,
+  parseAgyModelList,
   syncGeminiMcpConfig
 } from "./cliAgents";
+import { cliParts } from "./cliAgents/test/cliParts";
 import {
   buildGeminiExecInvocation,
   buildGeminiInteractiveGoalInvocation,
@@ -67,9 +72,8 @@ test("buildGeminiExecInvocation: new chat run is read-only sandboxed with catalo
     .filter((value): value is string => Boolean(value));
   assert.deepEqual(addDirIndexes, ["/repo/project", "/extra/history"]);
   const printPrompt = flagValue(invocation.args, "--print");
-  assert.ok(printPrompt?.includes("Say hi"));
-  assert.ok(printPrompt?.includes("AccordAgents Chat in default mode"));
-  assert.ok(printPrompt?.includes("read-only"));
+  // The member's message as it is: its mode and access are in its instructions.
+  assert.equal(printPrompt, "Say hi");
   // agy's own print deadline stays behind the app-side timeout.
   assert.equal(flagValue(invocation.args, "--print-timeout"), "180s");
 });
@@ -114,11 +118,11 @@ test("buildGeminiExecInvocation: auto mode and granted write skip tool confirmat
     }
   });
   assert.equal(write.args.includes("--dangerously-skip-permissions"), true);
-  const autoPrompt = flagValue(auto.args, "--print") ?? "";
-  assert.match(autoPrompt, /\/outside\/explicit-target\.txt/);
-  assert.doesNotMatch(autoPrompt, /File modifications are limited to the selected repository workspace/);
+  // A chat turn is the member's message as it is; where it may write is said
+  // once, in its session's instructions (antigravityAccessLines).
+  assert.equal(flagValue(auto.args, "--print"), "Create exactly /outside/explicit-target.txt with the text parity-proof.");
   assert.doesNotMatch(JSON.stringify(auto.args), /writable_roots|sandbox\.filesystem\.allowWrite/);
-  assert.match(flagValue(write.args, "--print") ?? "", /Do not create, modify, move, or delete files outside that workspace/);
+  assert.equal(flagValue(write.args, "--print"), "Do work");
 });
 
 test("buildGeminiExecInvocation: app MCP url/token travel through the process environment", () => {
@@ -159,6 +163,114 @@ test("a read-only agy run allows the app's own tools, as Claude Code's --allowed
       assert.equal(left.args.includes("--settings"), false, "settings the app cannot add to are left to agy as they are");
     }
   }
+});
+
+test("a member on a Gemini API key carries modelProvider into every agy launch, with or without the app-tool rules", () => {
+  const onKey = { ...participant, geminiSettings: { modelProvider: "gemini" } } as ParticipantConfig;
+  const appMcp = { url: "http://127.0.0.1:5123/mcp", token: "t", toolNames: ["app_chat_set_title"] };
+  const userSettings = { readable: true as const, permissions: { allow: ["command(npm test)"] } };
+  for (const build of [buildGeminiExecInvocation, buildGeminiInteractiveGoalInvocation]) {
+    // Read-only with app tools: one --settings with both, her rules kept.
+    const readOnly = build({ participant: onKey, prompt: "Hi", kind: "chat", options: { appMcp, userSettings, settingsPath: "/run/settings.json" } });
+    assert.equal(readOnly.args.filter((arg) => arg === "--settings").length, 1, "agy takes one --settings");
+    assert.equal(flagValue(readOnly.args, "--settings"), "/run/settings.json");
+    assert.deepEqual(readOnly.settings, {
+      modelProvider: "gemini",
+      permissions: { allow: ["command(npm test)", "mcp(accord_agents/app_chat_set_title)"] }
+    });
+    // Skipping confirmations adds no rules, but the key route still goes along.
+    for (const options of [{ appMcp, agentMode: "auto" as const }, { appMcp, permissions: { ...defaultChatAgentPermissions(), workspaceWrite: true } }]) {
+      const skipping = build({ participant: onKey, prompt: "Hi", kind: "chat", options: { ...options, settingsPath: "/run/settings.json" } });
+      assert.equal(skipping.args.includes("--dangerously-skip-permissions"), true);
+      assert.deepEqual(skipping.settings, { modelProvider: "gemini" });
+    }
+    // Her settings unreadable: no rules added, still on the key.
+    const unreadable = build({ participant: onKey, prompt: "Hi", kind: "chat", options: { appMcp, userSettings: { readable: false } } });
+    assert.deepEqual(JSON.parse(flagValue(unreadable.args, "--settings") ?? "{}"), { modelProvider: "gemini" });
+    // A member on the sign-in gets nothing new.
+    assert.equal(build({ participant, prompt: "Hi", kind: "chat", options: { agentMode: "auto" } }).args.includes("--settings"), false);
+  }
+});
+
+test("agy's model list is read as id and label, and --model gets the id agy accepts", () => {
+  // Captured from `agy models` (agy 1.5.11, 2026-11-18): `<id>\t<label>`.
+  const listed = parseAgyModelList("gemini-4-argon-medium\tGemini 4 Argon (Medium)\ngemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n\n");
+  assert.deepEqual(listed, [
+    { id: "gemini-4-argon-medium", label: "Gemini 4 Argon (Medium)", source: "cli", recommended: true },
+    { id: "gemini-3.8-flash-low", label: "Gemini 3.8 Flash (Low)", source: "cli", recommended: false }
+  ]);
+  // Earlier agy printed the label alone, which it also accepts as --model.
+  assert.deepEqual(parseAgyModelList("Fetching available models...\nGemini 3.5 Flash (Medium)\n").map((model) => [model.id, model.label]), [
+    ["Gemini 3.5 Flash (Medium)", "Gemini 3.5 Flash (Medium)"]
+  ]);
+  // A model saved while the whole line was taken for the id still runs.
+  assert.equal(geminiModelId("gemini-3.8-flash-low\tGemini 3.8 Flash (Low)"), "gemini-3.8-flash-low");
+  assert.equal(geminiModelId("Gemini 3.5 Flash (Medium)"), "Gemini 3.5 Flash (Medium)");
+  assert.equal(geminiModelId("  "), undefined);
+  // The pickers match such a saved model to its entry in the new list; other CLIs are untouched.
+  assert.equal(savedModelId("gemini-cli", "gemini-3.8-flash-low\tGemini 3.8 Flash (Low)"), "gemini-3.8-flash-low");
+  assert.equal(savedModelId("codex-cli", " gpt-5.5 "), "gpt-5.5");
+  const saved = { ...participant, model: "gemini-3.8-flash-low\tGemini 3.8 Flash (Low)" } as ParticipantConfig;
+  for (const build of [buildGeminiExecInvocation, buildGeminiInteractiveGoalInvocation]) {
+    assert.equal(flagValue(build({ participant: saved, prompt: "Hi", kind: "chat" }).args, "--model"), "gemini-3.8-flash-low");
+  }
+});
+
+test("a Gemini API key provider's model list is read from agy on that key, once for every open picker", async () => {
+  const runner = new CliAgentRunner();
+  const calls: Array<{ env: Record<string, string>; settings: Readonly<Record<string, unknown>> } | undefined> = [];
+  let fail = false;
+  cliParts(runner).modelCatalogs.listGeminiModelCatalog = async (fetchedAt: string, apiKey?: { env: Record<string, string>; settings: Readonly<Record<string, unknown>> }) => {
+    calls.push(apiKey);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    if (fail) {
+      throw new Error("agy exited with code 3: API key not valid");
+    }
+    return { kind: "gemini-cli", models: parseAgyModelList("gemini-4-carbon-low\tGemini 4 Carbon (Low)\n"), authoritative: true, fetchedAt };
+  };
+  const host = { id: "host-google", label: "Google Gemini API", baseUrl: "https://generativelanguage.googleapis.com", updatedAt: "2026-11-18T00:00:00.000Z" };
+
+  const [first, second] = await Promise.all([
+    runner.listHostModelCatalog({ host, apiKey: "gemini-key" }),
+    runner.listHostModelCatalog({ host, apiKey: "gemini-key" })
+  ]);
+  assert.equal(calls.length, 1, "two pickers at once share one agy run");
+  assert.deepEqual(calls[0], { env: { GEMINI_API_KEY: "gemini-key", GOOGLE_GEMINI_BASE_URL: "" }, settings: { modelProvider: "gemini" } });
+  assert.deepEqual(first.models.map((model) => model.id), ["gemini-4-carbon-low"]);
+  assert.deepEqual(second.models.map((model) => model.id), ["gemini-4-carbon-low"]);
+  assert.equal(first.models[0]?.recommended, false, "agy's default on a key is not the first one listed");
+  await runner.listHostModelCatalog({ host, apiKey: "gemini-key" });
+  assert.equal(calls.length, 1, "cached until the provider changes");
+
+  // A new key or URL reads the list again, through the URL the provider names;
+  // a failed read is not kept, so fixing the key brings the list back.
+  fail = true;
+  const edited = { ...host, baseUrl: "https://gateway.example/gemini", updatedAt: "2026-11-18T01:00:00.000Z" };
+  const failed = await runner.listHostModelCatalog({ host: edited, apiKey: "other-key" });
+  assert.deepEqual(calls[1]?.env, { GEMINI_API_KEY: "other-key", GOOGLE_GEMINI_BASE_URL: "https://gateway.example/gemini" });
+  assert.deepEqual(failed.models, [], "no signed-in list stands in for the key's");
+  assert.match(failed.error ?? "", /API key not valid/);
+  fail = false;
+  const fixed = await runner.listHostModelCatalog({ host: edited, apiKey: "other-key" });
+  assert.equal(calls.length, 3);
+  assert.deepEqual(fixed.models.map((model) => model.id), ["gemini-4-carbon-low"]);
+  assert.deepEqual([...cliParts(runner).modelCatalogs.hostModelCatalogs.keys()], ["host-google|2026-11-18T01:00:00.000Z"], "the old version's list is dropped");
+
+  const noKey = await runner.listHostModelCatalog({ host, apiKey: undefined });
+  assert.deepEqual(noKey.models, []);
+  assert.match(noKey.error ?? "", /Google Gemini API has no API key/);
+  const removed = await runner.listHostModelCatalog(undefined);
+  assert.deepEqual(removed.models, []);
+  assert.match(removed.error ?? "", /removed from Settings/);
+  assert.equal(calls.length, 3, "no agy run without a key or a provider");
+});
+
+test("agy models runs as the dedicated CLI does: the key only in the environment, the settings before the command", () => {
+  assert.deepEqual(agyModelsInvocation(), { args: ["models"], env: {} });
+  const onKey = agyModelsInvocation({ env: geminiApiKeyEnv("https://generativelanguage.googleapis.com", "gemini-key"), settings: GEMINI_API_KEY_SETTINGS });
+  assert.deepEqual(onKey.args, ["--settings", "{\"modelProvider\":\"gemini\"}", "models"]);
+  assert.deepEqual(onKey.env, { GEMINI_API_KEY: "gemini-key", GOOGLE_GEMINI_BASE_URL: "" });
+  assert.equal(onKey.args.join(" ").includes("gemini-key"), false, "the key never goes on the command line");
 });
 
 test("the User's agy settings and agy's headless denial are read as agy writes them", () => {
@@ -455,7 +567,7 @@ test("geminiMcpProxyLaunchArgs: packaged and default-app launches use the dedica
 test("compactGeminiSession: aborts when resume recovery started a fresh conversation", async () => {
   const runner = new CliAgentRunner();
   let calls = 0;
-  (runner as any).runGeminiOneShot = async () => {
+  cliParts(runner).geminiRuns.runGeminiOneShot = async () => {
     calls += 1;
     return {
       participant,
@@ -465,7 +577,7 @@ test("compactGeminiSession: aborts when resume recovery started a fresh conversa
       sessionRestarted: true
     };
   };
-  const result = await (runner as any).compactGeminiSession(
+  const result = await cliParts(runner).geminiRuns.compactGeminiSession(
     participant,
     undefined,
     "chat",
@@ -508,4 +620,49 @@ test("geminiTranscriptPathForConversation: points into the Antigravity brain", (
     transcript,
     path.join("/home/user", ".gemini", "antigravity-cli", "brain", "abc-123", ".system_generated", "logs", "transcript.jsonl")
   );
+});
+
+// The sessions view's access in agy's own terms (src/shared/chatAccessModes.ts):
+// agy runs in its own mode and nothing skips its confirmations; what the mode
+// would ask about, print mode refuses (agy 1.5.14, checked 2026-11-21: Default
+// refused write_file, accept-edits wrote in its workspace and refused the
+// command, plan refused Bash, and `--mode default` is not a value agy takes).
+for (const scenario of [
+  { name: "Default", agentMode: "default" as const, workspaceWrite: false, mode: undefined, agentModeSetting: "" },
+  { name: "Accept edits", agentMode: "default" as const, workspaceWrite: true, mode: "accept-edits", agentModeSetting: undefined },
+  { name: "Auto mode", agentMode: "auto" as const, workspaceWrite: false, mode: "auto", agentModeSetting: undefined },
+  { name: "Plan mode", agentMode: "plan" as const, workspaceWrite: false, mode: "plan", agentModeSetting: undefined },
+  // Codex's Full Access is not an agy mode: agy's Auto, never skipped confirmations.
+  { name: "given Codex's Full Access", agentMode: "full-access" as const, workspaceWrite: true, mode: "auto", agentModeSetting: undefined }
+]) {
+  test(`buildGeminiExecInvocation: agy ${scenario.name} runs in agy's own mode, never skipping its confirmations`, () => {
+    const invocation = buildGeminiExecInvocation({
+      participant,
+      prompt: "Do work",
+      repoPath: "/repo/project",
+      kind: "chat",
+      options: {
+        agentMode: scenario.agentMode,
+        permissions: { ...defaultChatAgentPermissions(), workspaceWrite: scenario.workspaceWrite, cliApprovals: true },
+        appMcp: { url: "http://127.0.0.1:1/mcp", token: "t", toolNames: ["app_chat_set_title"] },
+        userSettings: { readable: true }
+      }
+    });
+    assert.equal(flagValue(invocation.args, "--mode"), scenario.mode);
+    assert.equal(invocation.args.includes("--dangerously-skip-permissions"), false, "agy's own confirmations decide");
+    assert.equal(invocation.args.includes("--sandbox"), false, "the CLI's own default, not the classic read-only stand-in");
+    const settings = JSON.parse(flagValue(invocation.args, "--settings") ?? "{}") as { agentMode?: string; permissions?: { allow?: string[] } };
+    assert.equal(settings.agentMode, scenario.agentModeSetting, "agy's Default is its agentMode \"\" (its --mode has no default)");
+    assert.ok(settings.permissions?.allow?.some((rule) => rule.includes("app_chat_set_title")), "the app's own tools stay allowed, as print mode cannot ask");
+    assert.equal(flagValue(invocation.args, "--print"), "Do work", "what print mode cannot ask is in its instructions, said once");
+  });
+}
+
+test("buildGeminiExecInvocation: the classic controls keep the app's own agy mapping", () => {
+  const classic = buildGeminiExecInvocation({
+    participant, prompt: "Do work", repoPath: "/repo/project", kind: "chat",
+    options: { agentMode: "default", permissions: { ...defaultChatAgentPermissions(), workspaceWrite: true } }
+  });
+  assert.equal(classic.args.includes("--dangerously-skip-permissions"), true);
+  assert.equal(classic.args.includes("--mode"), false);
 });

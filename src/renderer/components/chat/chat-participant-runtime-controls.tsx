@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { ChevronDown, FileText, Globe2, Pencil, Terminal } from "lucide-react";
-import type { LucideIcon } from "lucide-react";
+import { CaretDownIcon, FileTextIcon, GlobeIcon, PencilSimpleIcon, TerminalIcon } from "@phosphor-icons/react";
+import type { Icon as PhosphorIcon } from "@phosphor-icons/react";
 
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
@@ -10,13 +10,14 @@ import {
   normalizeOptionalChatParticipantRequestPermission
 } from "../../../shared/agentPermissions";
 import { reasoningEffortOptionsForProvider } from "../../../shared/reasoningEffort";
-import { modelDetectionFailureText, useProviderModelCatalog } from "./use-provider-model-catalog";
+import { withClassicChatPermissions } from "../../../shared/chatAccessModes";
+import { modelDetectionFailureText, useProviderModelCatalog, type ProviderModelCatalogHost } from "./use-provider-model-catalog";
+import { savedModelId } from "../../../shared/geminiModels";
 import type {
   ChatAgentMode,
   ChatAgentPermissions,
   ChatParticipant,
   ChatParticipantRequestPermission,
-  CliProviderHost,
   ChatRoleParticipantDefaults,
   ChatParticipantWatcherPausedReason,
   ChatProviderKind,
@@ -25,6 +26,7 @@ import type {
 import { chatParticipantDisplayName } from "../conversation/conversation-display";
 import {
   CHAT_AGENT_MODE_OPTIONS,
+  chatAgentModeLabel,
   chatCliProviderLabel,
   chatInheritedCliSettingLabel,
   chatModelDefaultLabel
@@ -63,10 +65,11 @@ export function ParticipantRuntimeControls(props: {
   const participant = props.participant;
   const mode = normalizeChatAgentMode(participant.agentMode);
   const reasoningValue = participant.reasoningEffort ?? REASONING_DEFAULT_VALUE;
-  // The member carries a vendor snapshot of its added provider, enough for the
-  // model list and labels without a settings lookup.
-  const host = participant.hostId && participant.hostVendor && participant.kind !== "gemini-cli"
-    ? { vendor: participant.hostVendor, cli: participant.kind }
+  // The member carries a vendor snapshot of its added provider for the labels;
+  // the id lets an Antigravity member's model list be read with its provider's
+  // key (a removed provider then lists nothing and says so).
+  const host = participant.hostId && participant.hostVendor
+    ? { id: participant.hostId, vendor: participant.hostVendor, cli: participant.kind }
     : undefined;
   const cliSettingLabel = chatInheritedCliSettingLabel(participant.kind);
   const modelDefaultLabel = chatModelDefaultLabel(participant.kind, host);
@@ -152,7 +155,10 @@ export function ParticipantRuntimeControls(props: {
             ariaLabel="Mode"
             value={mode}
             disabled={controlsDisabled}
-            options={CHAT_AGENT_MODE_OPTIONS}
+            // Codex's Full Access, set from the sessions view, is shown as it is.
+            options={CHAT_AGENT_MODE_OPTIONS.some((option) => option.value === mode)
+              ? CHAT_AGENT_MODE_OPTIONS
+              : [...CHAT_AGENT_MODE_OPTIONS, { value: mode, label: chatAgentModeLabel(mode) }]}
             onChange={(value) => update({ agentMode: value as ChatAgentMode })}
           />
         </div>
@@ -264,7 +270,7 @@ function GhostSelect(props: {
     <span className={`chat-rt-ghost${props.muted ? " is-muted" : ""}${props.disabled ? " is-disabled" : ""}`}>
       {props.prefix && <span className="chat-rt-ghost-prefix">{props.prefix}</span>}
       <span className="chat-rt-ghost-val">{label}</span>
-      <ChevronDown size={11} aria-hidden />
+      <CaretDownIcon size={11} aria-hidden />
       <select
         className="chat-rt-ghost-native"
         value={props.value}
@@ -290,14 +296,14 @@ function GhostSelect(props: {
 
 function GhostModelSelect(props: {
   kind: ChatProviderKind;
-  host?: Pick<CliProviderHost, "vendor" | "cli">;
+  host?: ProviderModelCatalogHost;
   model?: string;
   defaultLabel: string;
   disabled: boolean;
   onChange: (model: string) => void;
 }): JSX.Element {
   const [manual, setManual] = useState(false);
-  const model = props.model?.trim() || undefined;
+  const model = savedModelId(props.kind, props.model);
   const { catalog } = useProviderModelCatalog(props.kind, props.host);
 
   const models = catalog?.models ?? [];
@@ -363,14 +369,15 @@ function PermissionsToggleRow(props: {
   onChange: (permissions: ChatAgentPermissions) => void;
 }): JSX.Element {
   const permissions = normalizeChatAgentPermissions(props.participant.permissions);
+  // Classic toggles mean what they say: a CLI mode chosen in the picker ends.
   function set(patch: Partial<ChatAgentPermissions>): void {
-    props.onChange({ ...permissions, ...patch });
+    props.onChange(withClassicChatPermissions(permissions, patch, props.participant.kind));
   }
-  const toggles: Array<{ label: string; icon: LucideIcon; checked: boolean; onChange: (value: boolean) => void }> = [
-    { label: "Read Files", icon: FileText, checked: permissions.repoRead, onChange: (value) => set({ repoRead: value }) },
-    { label: "Edit Files", icon: Pencil, checked: permissions.workspaceWrite, onChange: (value) => set({ workspaceWrite: value }) },
-    { label: "Run Shell", icon: Terminal, checked: permissions.shell.enabled, onChange: (value) => set({ shell: { ...permissions.shell, enabled: value } }) },
-    { label: "Access Web", icon: Globe2, checked: permissions.webAccess, onChange: (value) => set({ webAccess: value }) }
+  const toggles: Array<{ label: string; icon: PhosphorIcon; checked: boolean; onChange: (value: boolean) => void }> = [
+    { label: "Read Files", icon: FileTextIcon, checked: permissions.repoRead, onChange: (value) => set({ repoRead: value }) },
+    { label: "Edit Files", icon: PencilSimpleIcon, checked: permissions.workspaceWrite, onChange: (value) => set({ workspaceWrite: value }) },
+    { label: "Run Shell", icon: TerminalIcon, checked: permissions.shell.enabled, onChange: (value) => set({ shell: { ...permissions.shell, enabled: value } }) },
+    { label: "Access Web", icon: GlobeIcon, checked: permissions.webAccess, onChange: (value) => set({ webAccess: value }) }
   ];
   return (
     <div className="chat-rt-perms">

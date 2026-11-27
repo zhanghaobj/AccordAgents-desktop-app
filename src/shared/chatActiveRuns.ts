@@ -1,4 +1,4 @@
-import { readActiveRunOwnerIds, readActiveRunParticipants } from "./chatRunState";
+import { readActiveRunOwnerIds, readActiveRunParticipants, readParticipantCompactions } from "./chatRunState";
 import type { ChatMessage, Conversation } from "./types";
 
 export interface ActiveChatRunSummary {
@@ -18,6 +18,15 @@ type ConversationRunState = Pick<Conversation, "metadata" | "messages">;
  *  states the same rule in SQL. */
 export function isPendingReply(message: Pick<ChatMessage, "role" | "status">): boolean {
   return message.role === "participant" && message.status === "pending";
+}
+
+/** A member's choice card that still waits for the User's answer: not one
+ *  she answered on her server that the member's machine has not applied yet.
+ *  The chat list (`ConversationSummary.waitingChoice`,
+ *  `StorageService.listConversations`) states the same rule in SQL. */
+export function isWaitingChoice(message: Pick<ChatMessage, "role" | "metadata">): boolean {
+  return message.role === "participant" && message.metadata?.pendingChoice?.status === "pending" &&
+    message.metadata?.serverCard?.state !== "answered";
 }
 
 export function activeRunIdsForConversation(conversation: ConversationRunState): string[] {
@@ -110,6 +119,11 @@ export function activeRunSummaryForConversation(conversation: ConversationRunSta
 
   for (const [runId, participantId] of activeRemoteRunParticipants(conversation.metadata, liveRunIds)) {
     setParticipant(runId, participantId);
+  }
+
+  // A member's compaction is its run: its Stop reaches it.
+  for (const [participantId, state] of Object.entries(readParticipantCompactions(conversation.metadata))) {
+    setParticipant(state.runId, participantId);
   }
 
   for (const message of conversation.messages) {

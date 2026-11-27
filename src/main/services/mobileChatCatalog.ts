@@ -1,6 +1,8 @@
 import type { ChatMessage, ChatParticipant, Conversation, ConversationSummary } from "../../shared/types";
+import { chatViewFor, mainSessionParticipantId } from "../../shared/mainSession";
 import { chatMessageHiddenFromTimeline } from "../../shared/chatParticipantRequestThreads";
 import { turnFinishedNoteOf } from "../../shared/turnFinishedNoteSource";
+import { accordClosedLaunchId } from "../../shared/accordProgress";
 import { mobileChatGroupLabel, mobileSnippet } from "../../shared/mobileChatRow";
 import type { MobileControlCard } from "../../shared/mobileControlCards";
 import { phoneActivityEvents, timelineEventsFromSnapshot, type MobileChatListItem, type MobileTimelinePage } from "./mobileTimeline";
@@ -47,11 +49,16 @@ export interface MobileChatListOptions {
   pendingMessagesFor?: (conversationId: string) => Promise<ChatMessage[] | undefined>;
 }
 
+/** The chats the phone lists: the newest ones, and every pinned one however
+ *  old (the phone shows them under Pinned). */
+export function mobileListedChats(summaries: ConversationSummary[], include: (summary: ConversationSummary) => boolean = () => true): ConversationSummary[] {
+  const chats = summaries.filter((summary) => summary.kind === "chat" && summary.archived !== true && include(summary));
+  return [...chats.slice(0, MOBILE_CHAT_LIST_LIMIT), ...chats.slice(MOBILE_CHAT_LIST_LIMIT).filter((summary) => summary.pinned === true)];
+}
+
 export async function buildMobileChatList(store: MobileCatalogStore, options: MobileChatListOptions): Promise<MobileChatListItem[]> {
   const summaries = options.summaries ?? await store.listConversations();
-  const listed = summaries
-    .filter((summary) => summary.kind === "chat" && summary.archived !== true && (options.include?.(summary) ?? true))
-    .slice(0, MOBILE_CHAT_LIST_LIMIT);
+  const listed = mobileListedChats(summaries, (summary) => options.include?.(summary) ?? true);
   const items: MobileChatListItem[] = [];
   for (const summary of listed) {
     // The list needs each chat's members and its last line, not its
@@ -71,11 +78,15 @@ export async function buildMobileChatList(store: MobileCatalogStore, options: Mo
     // member's own words the desktop merely tidies away (a waiting status)
     // may stand in; a system trigger or a control message never does.
     const newest = conversation?.messages.slice().reverse().filter((message) => message.content.trim()) ?? [];
-    const lastMessage = newest.find((message) => !chatMessageHiddenFromTimeline(conversation as Conversation, message)) ??
+    // A closed Accord's line is her own view of the chat, not its news.
+    const lastMessage = newest.find((message) => !chatMessageHiddenFromTimeline(conversation as Conversation, message) && !accordClosedLaunchId(message)) ??
       newest.find((message) => message.role === "participant" && message.metadata?.hiddenFromTimeline !== true);
     const members = mobileChatMembers(conversation);
     const pendingCards = options.pendingCardsFor?.(summary.id, conversation);
     const activity = runState ? phoneActivityEvents(runState) : [];
+    // A chat with a main session has two views; its own (or the default)
+    // travels so the phone opens it as the desktop does.
+    const mainId = conversation ? mainSessionParticipantId(conversation.metadata) : undefined;
     items.push({
       id: summary.id,
       title: summary.title || "Chat",
@@ -89,7 +100,15 @@ export async function buildMobileChatList(store: MobileCatalogStore, options: Mo
         .map((participant) => participant.handle.startsWith("@") ? participant.handle : `@${participant.handle}`)
         .slice(0, 4),
       ...(pendingCards ? { pendingCards } : {}),
+      ...(closedAccordsOf(conversation).length ? { accordClosed: closedAccordsOf(conversation) } : {}),
+      ...(summary.pinned === true ? { pinned: true, ...(summary.pinnedAt ? { pinnedAt: summary.pinnedAt } : {}) } : {}),
+      // A choice card waits for the User: the server's own cards say so when
+      // read whole, else the chat's messages do.
+      ...((pendingCards ? pendingCards.some((card) => card.kind === "choice") : summary.waitingChoice === true) ? { waitingChoice: true } : {}),
       ...(activity.length ? { activity } : {}),
+      ...(mainId && conversation
+        ? { mainSessionParticipantId: mainId, chatView: chatViewFor(conversation.metadata), canSwitchView: true as const }
+        : {}),
       members: members.map((participant) => ({
         id: participant.id,
         handle: participant.handle,
@@ -98,6 +117,9 @@ export async function buildMobileChatList(store: MobileCatalogStore, options: Mo
         roleLabel: options.roleLabels.get(participant.roleConfigId) ?? participant.roleConfigId,
         // What the phone resolves a draft's member with, as the desktop does.
         roleConfigId: participant.roleConfigId,
+        // The title its delegation gave it: the sessions view's name for it.
+        ...(typeof participant.taskTitle === "string" && participant.taskTitle.trim() ? { taskTitle: participant.taskTitle } : {}),
+
         kind: participant.kind,
         ...(participant.avatarId ? { avatarId: participant.avatarId } : {}),
         ...(mobileParticipantIsAssistant(participant) ? { isAssistant: true } : {}),
@@ -194,6 +216,13 @@ export function mobileParticipantDisplayName(participant: Pick<ChatParticipant, 
 
 /** The project's folder name. Split on either separator: the server reads
  *  paths the desktop wrote, whatever system that is. */
+
+/** The Accords folded into a chat, as its copy here records them over the
+ *  whole chat (the loaded page may not hold their lines). */
+function closedAccordsOf(conversation: Conversation | undefined): string[] {
+  const ids = conversation?.metadata?.accordClosedLaunchIds;
+  return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string" && Boolean(id)) : [];
+}
 
 export function mobileWhoLabel(message: ChatMessage | undefined): string | undefined {
   if (!message) {

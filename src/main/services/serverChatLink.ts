@@ -1,6 +1,8 @@
+import type { HubAlertRequest, HubAlertResult } from "../../shared/urgentAlerts";
+import { accordClosedLaunchId } from "../../shared/accordProgress";
 import { HubClient, HubIdentityError, HubHttpError } from "./hubClient";
 import { HubOpsClient, HUB_FEED_CURSOR_KEY, type HubOpOutcome } from "./hubOpsClient";
-import { conversationFieldsOf, newOpId, type ChatServerLink } from "./chatServerOps";
+import { conversationFieldsOf, newOpId, type ChatServerLink, type ChatServerQueue } from "./chatServerOps";
 import { LOCAL_MESSAGE_METADATA_KEYS } from "./chatChanges";
 import type { HubSigningIdentity } from "./hubAuth";
 import type { StorageService } from "./storage";
@@ -72,6 +74,10 @@ export class ServerChatLink {
   constructor(private readonly options: {
     storage: StorageService;
     chat: ChatService;
+    /** True while this device goes down (a machine draining, closed, or
+     *  stopped by another of its programs): the feed is not read then, so
+     *  nothing it would turn down counts as taken on the server. */
+    readPaused?: () => boolean;
     identity: () => Promise<HubSigningIdentity & { publicKeyDerBase64: string }>;
     /** The User's own server, when she set one up. */
     hubConfig: () => Promise<{ url: string; hubId?: string; hubKey?: string } | undefined>;
@@ -129,6 +135,27 @@ export class ServerChatLink {
       return { ok: false, error: { code: "server_unavailable", message: "Memory is moving to your server (or this link is still starting); try again in a minute. It does not mean there is no memory." } };
     }
     return this.memoryVia<T>(client, request, cancel);
+  }
+
+  /**
+   * One request about urgent alerts (HubAlerts), which only the server
+   * carries. A request without an answer says so; it never reads as sent.
+   */
+  async alerts<T>(request: HubAlertRequest, cancel?: AbortSignal): Promise<HubAlertResult<T>> {
+    const client = this.client;
+    if (!client) {
+      return { ok: false, error: { code: "server_unavailable", message: "This device is not linked to your server yet." } };
+    }
+    try {
+      return await client.alerts<T>(request, cancel);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.options.log("server.alerts.failed", { action: request.action, status: error instanceof HubHttpError ? error.status : undefined, message: message.slice(0, 300) });
+      if (error instanceof HubHttpError && error.status === 404) {
+        return { ok: false, error: { code: "server_unavailable", message: "Your server is older than this app and has no urgent alerts yet; it will once it updates." } };
+      }
+      return { ok: false, error: { code: "server_unavailable", message: `Your server could not be reached (${message.slice(0, 200)}).` } };
+    }
   }
 
   /** The computer's copy reads and writes through the link it started on,
@@ -229,11 +256,30 @@ export class ServerChatLink {
     return put;
   }
 
+  /** The statements that queue operations with a local save (alsoCommit),
+   *  in this device's own database: a save that began before the link
+   *  stopped still commits with them, and they go at the next start. */
+  private queueSql(ops: HubOp[], condition?: string): string {
+    return this.options.storage.hubClientOps().insertSql(ops, new Date().toISOString(), condition);
+  }
+
+  /** Where the chats queue what they change while no link stands (the app
+   *  quitting, or between two links): sent by the next one that starts. */
+  private parkedQueue(): ChatServerQueue {
+    return {
+      deviceId: () => this.deviceIdValue,
+      queueSql: (ops, condition) => this.queueSql(ops, condition),
+      enqueue: (ops) => this.options.storage.hubClientOps().enqueue(ops, new Date().toISOString())
+    };
+  }
+
   /** The link as ChatService uses it. */
   private chatLink(): ChatServerLink {
     return {
       deviceId: () => this.deviceIdValue,
-      queueSql: (ops, condition) => this.requireOps().queueSql(ops, condition),
+      queueSql: (ops, condition) => this.queueSql(ops, condition),
+      // A Stop, a claim or a turn's end sent through a link that has stopped
+      // fails, as before: the parked queue takes the chats' own changes.
       enqueue: (ops) => this.requireOps().enqueue(ops),
       nudge: () => this.ops?.nudge(),
       messageAccepted: async (conversationId, messageId, signal) => {
@@ -309,6 +355,7 @@ export class ServerChatLink {
       client: () => this.ready ? this.client : undefined,
       apply: (entries: HubFeedEntry[]) => this.applyEntries(entries),
       resync: () => this.resync(),
+      readPaused: () => this.feedPauses > 0 || this.options.readPaused?.() === true,
       beforeSend: (ops, sendingTo) => this.putPictures(ops, sendingTo),
       onAnswered: (row, outcome: HubOpOutcome) => {
         if (outcome.status === "rejected") this.options.log("chat.server.op-rejected", { opId: row.opId, kind: row.kind, conversationId: row.conversationId, reason: outcome.reason });
@@ -472,7 +519,9 @@ export class ServerChatLink {
     legacy?.abort.abort();
     await legacy?.done;
     await this.ops?.stop();
-    this.options.chat.setServerLink(undefined);
+    // What the chats change from here on (a member's reply that ends while
+    // the app quits) still queues, and goes at the next start.
+    this.options.chat.setServerLink(undefined, this.deviceIdValue ? this.parkedQueue() : undefined);
     this.options.chat.setServerChatReader(undefined);
     this.options.artifacts?.setServerLink(undefined);
     this.ops = undefined;
@@ -515,6 +564,26 @@ export class ServerChatLink {
     this.machineNames = new Map((await this.options.machineNames()).map((machine) => [machine.id, machine.name]));
   }
 
+  /** Holders of pauseFeed: while any holds it, the feed is not read. */
+  private feedPauses = 0;
+
+  /** Stops reading the server's feed until the returned resume is called (a
+   *  machine stopping), once a batch being applied is done; holds from
+   *  before the link starts too. What the server places meanwhile stays
+   *  unread there, so the server starts the machine again for it. */
+  async pauseFeed(): Promise<() => void> {
+    this.feedPauses += 1;
+    let resumed = false;
+    const resume = (): void => {
+      if (resumed) return;
+      resumed = true;
+      this.feedPauses -= 1;
+      if (this.feedPauses === 0) this.ops?.wakeReader();
+    };
+    await this.ops?.quiesceReading();
+    return resume;
+  }
+
   /** Whether writes reach the server now (undefined: not linked). */
   reachable(): boolean | undefined {
     if (!this.ops) return undefined;
@@ -530,6 +599,17 @@ export class ServerChatLink {
     const status = await this.ops.status();
     if (this.identityProblem) return { ...status, unreachableSince: status.unreachableSince ?? this.identityProblem.since, lastError: this.identityProblem.message, ready: this.ready };
     return { ...status, ready: this.ready };
+  }
+
+  /** Waits until nothing this device queued is left unsent, at most
+   *  `timeoutMs`; resolves with how many are left (undefined: no link). */
+  async waitUntilSent(timeoutMs: number): Promise<number | undefined> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const queued = (await this.status().catch(() => undefined))?.queued;
+      if (queued === undefined || queued === 0 || Date.now() >= deadline) return queued;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
   }
 
   async failures(): Promise<ReturnType<ReturnType<StorageService["hubClientOps"]>["failures"]>> {
@@ -796,7 +876,11 @@ export class ServerChatLink {
   /** One chat moved to the server, in pages; returns the pages sent. */
   private async importChat(client: HubClient, conversation: Conversation): Promise<number> {
     const fields = { ...conversationFieldsOf(conversation), updatedAt: conversation.updatedAt };
-    const messages = conversation.messages.map(messageForImport);
+    // A closed Accord's line the old server refused draws nothing: moved, it
+    // would fold that Accord on every device.
+    const messages = conversation.messages
+      .filter((message) => !(accordClosedLaunchId(message) && message.metadata?.serverRejected))
+      .map(messageForImport);
     const order = messages.map((message) => message.id);
     const pages: ChatMessage[][] = [];
     let current: ChatMessage[] = [];

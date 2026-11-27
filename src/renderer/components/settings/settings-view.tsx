@@ -7,6 +7,7 @@ import type {
   ChatParticipantConfigUpdate,
   CliProviderHostUpdate,
   ChatProviderKind,
+  NewChatDefaultsUpdate,
   ChatPromptContextSettings,
   ChatRoleConfigUpdate,
   ChatSavedPromptConfigUpdate,
@@ -27,12 +28,13 @@ import { BehaviorRuleSettingsSection } from "./behavior-rules-settings-section";
 import { SavedPromptsSettingsSection } from "./saved-prompts-settings-section";
 import { EnvironmentSettingsSection } from "./environment-settings-section";
 import { PluginsSettingsSection } from "./plugins/plugins-settings-section";
-import { X } from "lucide-react";
+import { XIcon } from "@phosphor-icons/react";
 import { AwsSettingsPage } from "./aws-settings-page";
 import { ScriptsSettingsSection } from "./scripts-settings-section";
+import { AlertsSettingsSection } from "./alerts-settings-section";
 import { MemorySettingsSection } from "./memory-settings-section";
 
-export type SettingsSection = "general" | "aws" | "environment" | "scripts" | "roles" | "behavior-rules" | "saved-prompts" | "participants" | "plugins" | "memory";
+export type SettingsSection = "general" | "aws" | "environment" | "scripts" | "alerts" | "roles" | "behavior-rules" | "saved-prompts" | "participants" | "plugins" | "memory";
 
 export function SettingsView(props: {
   section: SettingsSection;
@@ -40,6 +42,7 @@ export function SettingsView(props: {
   agents: AgentHealth[];
   updateProvider: (provider: ProviderSettings, patch: { enabled?: boolean }) => Promise<void>;
   setAssistantProviderKind: (kind: ChatProviderKind) => Promise<void>;
+  setNewChatDefaults: (update: NewChatDefaultsUpdate) => Promise<void>;
   saveChatRoleConfig: (update: ChatRoleConfigUpdate) => Promise<void>;
   archiveChatRoleConfig: (id: string) => Promise<void>;
   saveChatBehaviorRuleConfig: (update: ChatBehaviorRuleConfigUpdate) => Promise<void>;
@@ -63,12 +66,13 @@ export function SettingsView(props: {
   getAgentEnvironment: () => Promise<AgentEnvironmentSnapshot>;
   saveAgentEnvironmentVariable: (request: SaveAgentEnvironmentVariableRequest) => Promise<AgentEnvironmentSnapshot>;
   deleteAgentEnvironmentVariable: (request: DeleteAgentEnvironmentVariableRequest) => Promise<AgentEnvironmentSnapshot>;
+  refreshAgentEnvironment: () => Promise<AgentEnvironmentSnapshot>;
   onTryPluginInChat: (plugin: PluginCatalogItem) => void;
   sidebarCollapsed: boolean;
   onExpandSidebar: () => void;
   onClose: () => void;
 }): JSX.Element {
-  const [pluginHeaderAction, setPluginHeaderAction] = useState<ReactNode>();
+  const [headerAction, setHeaderAction] = useState<ReactNode>();
   const title = props.section === "general"
     ? "General"
     : props.section === "aws"
@@ -77,6 +81,8 @@ export function SettingsView(props: {
       ? "Environment"
     : props.section === "scripts"
       ? "Scheduled Tasks"
+    : props.section === "alerts"
+      ? "Alerts"
       : props.section === "roles"
         ? "Roles"
         : props.section === "behavior-rules"
@@ -94,14 +100,14 @@ export function SettingsView(props: {
       <div className={`settings-view-inner ${props.section === "participants" ? "settings-view-inner-participants" : ""}`}>
         <div className="settings-view-head" data-titlebar>
           <div className="settings-view-head-lead">
-            {props.sidebarCollapsed && <SidebarToggleButton expanded={false} onToggle={props.onExpandSidebar} />}
+            {props.sidebarCollapsed && <span className="settings-view-sidebar-toggle"><SidebarToggleButton expanded={false} onToggle={props.onExpandSidebar} /></span>}
             <h1>{title}</h1>
           </div>
           <div className="settings-view-head-actions">
-            {props.section === "plugins" && pluginHeaderAction}
+            {(props.section === "plugins" || props.section === "environment") && headerAction}
             <IconButton
               size="sm"
-              icon={X}
+              icon={XIcon}
               label="Close settings"
               tooltip="Close settings"
               onClick={props.onClose}
@@ -142,15 +148,18 @@ export function SettingsView(props: {
             getAgentEnvironment={props.getAgentEnvironment}
             saveAgentEnvironmentVariable={props.saveAgentEnvironmentVariable}
             deleteAgentEnvironmentVariable={props.deleteAgentEnvironmentVariable}
+            refreshAgentEnvironment={props.refreshAgentEnvironment}
+            onHeaderActionChange={setHeaderAction}
           />
         )}
         {props.section === "scripts" && <ScriptsSettingsSection />}
+        {props.section === "alerts" && <AlertsSettingsSection />}
         {props.section === "memory" && <MemorySettingsSection />}
         {props.section === "plugins" && (
           <PluginsSettingsSection
             repoPath={props.settings.lastRepoPath}
             onTryPluginInChat={props.onTryPluginInChat}
-            onHeaderActionChange={setPluginHeaderAction}
+            onHeaderActionChange={setHeaderAction}
           />
         )}
         {props.section === "general" && (
@@ -161,6 +170,7 @@ export function SettingsView(props: {
             deleteCliProviderHost={props.deleteCliProviderHost}
             agents={props.agents}
             assistantProviderKind={props.settings.assistantProviderKind}
+            newChatDefaults={props.settings.newChatDefaults}
             repoFileOpenAction={props.settings.repoFileOpenAction}
             repoFileExternalOpenAction={props.settings.repoFileExternalOpenAction}
             betaUpdates={props.settings.betaUpdates}
@@ -173,6 +183,7 @@ export function SettingsView(props: {
             mobileControl={props.settings.mobileControl}
             updateProvider={props.updateProvider}
             setAssistantProviderKind={props.setAssistantProviderKind}
+            setNewChatDefaults={props.setNewChatDefaults}
             setRepoFileOpenPreference={props.setRepoFileOpenPreference}
             setRepoFileExternalOpenPreference={props.setRepoFileExternalOpenPreference}
             setBetaUpdates={props.setBetaUpdates}

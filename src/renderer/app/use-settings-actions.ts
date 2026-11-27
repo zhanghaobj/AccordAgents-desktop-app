@@ -4,6 +4,7 @@ import type {
   ChatParticipantConfigUpdate,
   CliProviderHostUpdate,
   ChatProviderKind,
+  NewChatDefaultsUpdate,
   ChatPromptContextSettings,
   ChatRoleConfigUpdate,
   ChatSavedPromptConfigUpdate,
@@ -20,10 +21,12 @@ import type { AppState } from "./app-state";
 export interface SettingsActions {
   updateProvider: (provider: ProviderSettings, patch: { enabled?: boolean; model?: string }) => Promise<void>;
   setAssistantProviderKind: (kind: ChatProviderKind) => Promise<void>;
+  setNewChatDefaults: (update: NewChatDefaultsUpdate) => Promise<void>;
   setRepoFileOpenPreference: (action: RepoFileOpenAction | null) => Promise<void>;
   setRepoFileExternalOpenPreference: (action: RepoFileExternalOpenAction | null) => Promise<void>;
   setBetaUpdates: (enabled: boolean) => Promise<void>;
   setCrashReports: (enabled: boolean) => Promise<void>;
+  dismissCrashReportsNotice: () => Promise<void>;
   setCliAgentRunTimeoutMs: (timeoutMs: number) => Promise<void>;
   setChatParticipantRequestMaxDepth: (maxDepth: number) => Promise<void>;
   setChatParticipantRequestPromptMaxChars: (maxChars: number) => Promise<void>;
@@ -33,6 +36,7 @@ export interface SettingsActions {
   getAgentEnvironment: () => Promise<AgentEnvironmentSnapshot>;
   saveAgentEnvironmentVariable: (request: SaveAgentEnvironmentVariableRequest) => Promise<AgentEnvironmentSnapshot>;
   deleteAgentEnvironmentVariable: (request: DeleteAgentEnvironmentVariableRequest) => Promise<AgentEnvironmentSnapshot>;
+  refreshAgentEnvironment: () => Promise<AgentEnvironmentSnapshot>;
   saveChatRoleConfig: (update: ChatRoleConfigUpdate) => Promise<void>;
   archiveChatRoleConfig: (id: string) => Promise<void>;
   saveChatBehaviorRuleConfig: (update: ChatBehaviorRuleConfigUpdate) => Promise<void>;
@@ -76,6 +80,10 @@ export function useSettingsActions(state: AppState): SettingsActions {
     }
   }
 
+  async function setNewChatDefaults(update: NewChatDefaultsUpdate): Promise<void> {
+    await updateSettings(() => window.consensus.setNewChatDefaults(update));
+  }
+
   async function setRepoFileOpenPreference(action: RepoFileOpenAction | null): Promise<void> {
     await updateSettings(() => window.consensus.setRepoFileOpenPreference(action));
   }
@@ -90,6 +98,16 @@ export function useSettingsActions(state: AppState): SettingsActions {
 
   async function setCrashReports(enabled: boolean): Promise<void> {
     await updateSettings(() => window.consensus.setCrashReports(enabled));
+  }
+
+  // Not through updateSettings: closing the notice must not clear an error
+  // card the User has not read yet.
+  async function dismissCrashReportsNotice(): Promise<void> {
+    try {
+      state.setSettings(await window.consensus.dismissCrashReportsNotice());
+    } catch (caught) {
+      state.setError(errorText(caught));
+    }
   }
 
   async function setCliAgentRunTimeoutMs(timeoutMs: number): Promise<void> {
@@ -122,13 +140,20 @@ export function useSettingsActions(state: AppState): SettingsActions {
 
   async function saveAgentEnvironmentVariable(request: SaveAgentEnvironmentVariableRequest): Promise<AgentEnvironmentSnapshot> {
     const snapshot = await loadSettingResult(() => window.consensus.saveAgentEnvironmentVariable(request));
-    await refreshAgentsAfterEnvironmentMutation();
+    // The page shows the saved value at once; the CLIs are checked again behind it.
+    void refreshAgentsAfterEnvironmentMutation();
     return snapshot;
   }
 
   async function deleteAgentEnvironmentVariable(request: DeleteAgentEnvironmentVariableRequest): Promise<AgentEnvironmentSnapshot> {
     const snapshot = await loadSettingResult(() => window.consensus.deleteAgentEnvironmentVariable(request));
-    await refreshAgentsAfterEnvironmentMutation();
+    void refreshAgentsAfterEnvironmentMutation();
+    return snapshot;
+  }
+
+  async function refreshAgentEnvironment(): Promise<AgentEnvironmentSnapshot> {
+    const snapshot = await loadSettingResult(() => window.consensus.refreshAgentEnvironment());
+    void refreshAgentsAfterEnvironmentMutation();
     return snapshot;
   }
 
@@ -237,10 +262,12 @@ export function useSettingsActions(state: AppState): SettingsActions {
   return {
     updateProvider,
     setAssistantProviderKind,
+    setNewChatDefaults,
     setRepoFileOpenPreference,
     setRepoFileExternalOpenPreference,
     setBetaUpdates,
     setCrashReports,
+    dismissCrashReportsNotice,
     setCliAgentRunTimeoutMs,
     setChatParticipantRequestMaxDepth,
     setChatParticipantRequestPromptMaxChars,
@@ -250,6 +277,7 @@ export function useSettingsActions(state: AppState): SettingsActions {
     getAgentEnvironment,
     saveAgentEnvironmentVariable,
     deleteAgentEnvironmentVariable,
+    refreshAgentEnvironment,
     saveChatRoleConfig,
     archiveChatRoleConfig,
     saveChatBehaviorRuleConfig,

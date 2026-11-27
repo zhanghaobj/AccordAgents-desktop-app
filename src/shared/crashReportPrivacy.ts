@@ -4,6 +4,11 @@
 // scrubs every event (its own and the renderer's) before it is sent.
 
 import {
+  USAGE_BUILTIN_ROLE_IDS,
+  USAGE_COUNT_BUCKETS,
+  USAGE_ISO_WEEK_PATTERN,
+  USAGE_WEEKLY_SNAPSHOT,
+  USAGE_WEEKLY_SNAPSHOT_KEYS,
   USAGE_LOCALE_PATTERN,
   USAGE_SIGNAL_ATTRIBUTE_KEYS,
   USAGE_SIGNAL_NAMES,
@@ -106,12 +111,22 @@ export interface CrashReportBreadcrumb {
   data?: Record<string, unknown>;
 }
 
+// The SDK's breadcrumbs about the computer rather than the app: sleep and
+// wake, battery, screen lock, displays added or changed, a screen reader or
+// other accessibility tool turned on, the graphics card's details, and a
+// proxy or certificate of the network the computer is on.
+const COMPUTER_EVENT_BREADCRUMB = /^(?:(?:powerMonitor|screen)\.|app\.(?:accessibility-support-changed|gpu-info-update|certificate-error|select-client-certificate|login)$)/;
+
 /** Console output can carry prompts and replies, and the click trail names
- *  chats and members; neither is sent. Network breadcrumbs keep the method
- *  and status, not the address. */
+ *  chats and members; neither is sent. Nor are the computer's own events:
+ *  a report keeps what the app did, not the computer. Network breadcrumbs
+ *  keep the method and status, not the address. */
 export function scrubCrashReportBreadcrumb<T extends CrashReportBreadcrumb>(breadcrumb: T, homeDir = ""): T | null {
   const category = breadcrumb.category ?? "";
   if (category === "console" || category.startsWith("ui.")) {
+    return null;
+  }
+  if (category === "electron" && COMPUTER_EVENT_BREADCRUMB.test(breadcrumb.message ?? "")) {
     return null;
   }
   const scrubbed: CrashReportBreadcrumb = { ...breadcrumb };
@@ -145,8 +160,19 @@ export interface CrashReportEvent {
   breadcrumbs?: CrashReportBreadcrumb[];
   request?: unknown;
   extra?: Record<string, unknown>;
-  user?: { id?: string | number };
+  user?: { id?: string | number; geo?: object };
 }
+
+/** What is kept of the contexts the SDK fills in: the app's version and the
+ *  system's name and version. Everything else in them describes the computer
+ *  or where it is: hardware, memory, screen, time zone, locale, when it was
+ *  started. A context that is not listed is dropped whole. */
+const CRASH_REPORT_CONTEXT_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  app: ["app_name", "app_version"],
+  os: ["name", "version"],
+  // Ids the SDK made up for this report.
+  trace: ["trace_id", "span_id", "parent_span_id"]
+};
 
 /** String values scrubbed, numbers and flags kept, objects passed through. */
 function scrubStringValues(record: Record<string, unknown>, homeDir: string): Record<string, unknown> {
@@ -170,10 +196,12 @@ export function scrubCrashReportEvent<T extends CrashReportEvent>(event: T, home
     scrubbed.tags = scrubStringValues(scrubbed.tags, homeDir);
   }
   if (scrubbed.contexts) {
-    const contexts: Record<string, Record<string, unknown> | undefined> = {};
-    for (const [name, context] of Object.entries(scrubbed.contexts)) {
-      // The trace context is ids the SDK made up; the rest can carry text.
-      contexts[name] = context && name !== "trace" ? scrubStringValues(context, homeDir) : context;
+    const contexts: Record<string, Record<string, unknown>> = {};
+    for (const [name, fields] of Object.entries(CRASH_REPORT_CONTEXT_FIELDS)) {
+      const context = scrubbed.contexts[name];
+      if (!context) continue;
+      const kept = Object.fromEntries(Object.entries(context).filter(([key]) => fields.includes(key)));
+      if (Object.keys(kept).length > 0) contexts[name] = name === "trace" ? kept : scrubStringValues(kept, homeDir);
     }
     scrubbed.contexts = contexts;
   }
@@ -210,11 +238,11 @@ export function scrubCrashReportEvent<T extends CrashReportEvent>(event: T, home
     scrubbed.extra = extra;
   }
   delete scrubbed.request;
-  if (scrubbed.user) {
-    // Only the random install id identifies a user; nothing the SDK or a
-    // renderer adds (IP, name, email) goes with it.
-    scrubbed.user = scrubbed.user.id === undefined ? undefined : { id: scrubbed.user.id };
-  }
+  // Only the random install id identifies a user; nothing the SDK or a
+  // renderer adds (IP, name, email) goes with it. The empty place is not
+  // noise: without one Sentry looks up the city from the connection's IP
+  // address, also when it stores no address.
+  scrubbed.user = { ...(scrubbed.user?.id === undefined ? {} : { id: scrubbed.user.id }), geo: {} };
   return scrubbed as T;
 }
 
@@ -240,8 +268,12 @@ const USAGE_LOG_SEQUENCE_ATTRIBUTE = "sentry.timestamp.sequence";
 
 const APP_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/;
 
+/** The weekly snapshot's own numbers: on any other signal they are dropped. */
+const USAGE_SNAPSHOT_ONLY_KEYS: ReadonlySet<string> = new Set(USAGE_WEEKLY_SNAPSHOT_KEYS);
+
 /** Whether one attribute of a usage signal may leave, by its name and value. */
-function usageLogAttributeAllowed(key: string, value: unknown): boolean {
+function usageLogAttributeAllowed(key: string, value: unknown, signal?: unknown): boolean {
+  if (USAGE_SNAPSHOT_ONLY_KEYS.has(key) && signal !== USAGE_WEEKLY_SNAPSHOT) return false;
   if (USAGE_LOG_SDK_ATTRIBUTES.has(key)) return typeof value === "string";
   if (isUsageReadyAttribute(key)) return typeof value === "boolean";
   switch (key) {
@@ -250,7 +282,27 @@ function usageLogAttributeAllowed(key: string, value: unknown): boolean {
     case "os": return isUsageOs(value);
     case "app_version": return typeof value === "string" && APP_VERSION_PATTERN.test(value);
     case "locale": return typeof value === "string" && USAGE_LOCALE_PATTERN.test(value);
+    case "team_device": return typeof value === "boolean";
     case "provider_family": return isUsageProviderFamily(value);
+    case "week": return typeof value === "string" && USAGE_ISO_WEEK_PATTERN.test(value);
+    case "members_total":
+    case "max_members_in_chat":
+    case "chats_with_2plus_members":
+    case "chats_sessions_view_active":
+    case "chats_classic_view_active":
+      return typeof value === "string" && (USAGE_COUNT_BUCKETS as readonly string[]).includes(value);
+    case "distinct_roles_in_use":
+    case "custom_roles_count":
+      return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 100_000;
+    case "builtin_roles_in_use": {
+      // Only the app's own role ids, each once and sorted: a role the person
+      // made is never named, and the value cannot grow past the list.
+      if (typeof value !== "string") return false;
+      if (value === "none") return true;
+      const ids = value.split(",");
+      return ids.length <= USAGE_BUILTIN_ROLE_IDS.size &&
+        ids.every((id, index) => USAGE_BUILTIN_ROLE_IDS.has(id) && (index === 0 || ids[index - 1] < id));
+    }
     default: return false;
   }
 }
@@ -269,7 +321,7 @@ export function scrubUsageLog<T extends CrashReportLog>(log: T): T | null {
   const kept: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(attributes)) {
     if (USAGE_SIGNAL_ATTRIBUTE_KEYS.has(key) || USAGE_LOG_SDK_ATTRIBUTES.has(key)) {
-      if (usageLogAttributeAllowed(key, value)) kept[key] = value;
+      if (usageLogAttributeAllowed(key, value, name)) kept[key] = value;
     }
   }
   return { ...log, level: "info", attributes: kept };
@@ -299,7 +351,7 @@ export function scrubSerializedUsageLogs(items: ReadonlyArray<unknown>): Seriali
     const keptAttributes: Record<string, { value?: unknown; type?: unknown }> = {};
     for (const [key, attribute] of Object.entries(attributes)) {
       if (!attribute) continue;
-      if (key === USAGE_LOG_SEQUENCE_ATTRIBUTE ? typeof attribute.value === "number" : usageLogAttributeAllowed(key, attribute.value)) {
+      if (key === USAGE_LOG_SEQUENCE_ATTRIBUTE ? typeof attribute.value === "number" : usageLogAttributeAllowed(key, attribute.value, name)) {
         keptAttributes[key] = attribute;
       }
     }

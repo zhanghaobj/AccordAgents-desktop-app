@@ -9,6 +9,8 @@ import { approvalHasCard, controlCardFromApproval } from "../../shared/mobileCon
 import { wantedHubCards } from "../../shared/hubCards";
 import { APP_CONNECTOR_SIGN_IN_TOOL } from "../../shared/appMcpToolContracts";
 import { ChatService } from "./chat";
+import { chatParts } from "./chat/test/chatParts";
+import { isChatAppToolApproval } from "./chat/approvals/approvalRecords";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 const ROLE: ChatRoleConfig = { id: "engineer", label: "Engineer", instructions: "Answer directly.", version: 1, updatedAt: NOW };
@@ -16,7 +18,10 @@ const AUTH_URL = "https://claude.ai/api/organizations/org/mcp/start-auth/sentry?
 
 test("a connector already connected answers at once, with no card", async () => {
   const { service, storage, cli } = testService({ "claude.ai Sentry": "connected" });
+  let signedIn = 0;
+  service.setConnectorSignedInObserver(() => { signedIn += 1; });
   const result = await service.requestConnectorSignInFromTool(actor(), { connector: "claude.ai Sentry" });
+  assert.equal(signedIn, 0, "already connected: no sign-in through the card");
   assert.equal(result.status, "connected");
   assert.equal(approvals(storage).length, 0);
   assert.deepEqual(cli.sent.map((request) => request.subtype), ["mcp_status"]);
@@ -34,6 +39,8 @@ test("a name the CLI does not list gives the names like it, never the whole list
 
 test("signing in: the card carries the CLI's address, Done reconnects the server and the member gets connected", async () => {
   const { service, storage, cli } = testService({ "claude.ai Sentry": "needs-auth" });
+  let signedIn = 0;
+  service.setConnectorSignedInObserver(() => { signedIn += 1; });
   const asking = service.requestConnectorSignInFromTool(actor(), { connector: "Sentry", reason: "To read the crash in issue 42." });
   const card = await waitForCard(storage);
   assert.equal(card.toolName, APP_CONNECTOR_SIGN_IN_TOOL);
@@ -48,6 +55,7 @@ test("signing in: the card carries the CLI's address, Done reconnects the server
   const result = await asking;
 
   assert.equal(result.status, "connected");
+  assert.equal(signedIn, 1, "the usage signal is told once");
   assert.match(String(result.message), /available now, in this same reply/);
   assert.deepEqual(cli.sent.map((request) => request.subtype), ["mcp_status", "mcp_authenticate", "mcp_reconnect", "mcp_status"]);
   const answered = approvals(storage)[0];
@@ -58,21 +66,27 @@ test("signing in: the card carries the CLI's address, Done reconnects the server
 
 test("Done without finishing in the browser says the CLI still wants a sign-in", async () => {
   const { service, storage } = testService({ "claude.ai Sentry": "needs-auth" });
+  let signedIn = 0;
+  service.setConnectorSignedInObserver(() => { signedIn += 1; });
   const asking = service.requestConnectorSignInFromTool(actor(), { connector: "claude.ai Sentry" });
   const card = await waitForCard(storage);
   await service.respondToAppToolApproval({ conversationId: CHAT_ID, approvalId: card.id, approve: true });
   const result = await asking;
   assert.equal(result.status, "needs-auth");
+  assert.equal(signedIn, 0);
   assert.match(String(approvals(storage)[0].error), /still reports needs-auth/);
 });
 
 test("Not now declines, and nothing is reconnected", async () => {
   const { service, storage, cli } = testService({ "claude.ai Sentry": "needs-auth" });
+  let signedIn = 0;
+  service.setConnectorSignedInObserver(() => { signedIn += 1; });
   const asking = service.requestConnectorSignInFromTool(actor(), { connector: "claude.ai Sentry" });
   const card = await waitForCard(storage);
   await service.respondToAppToolApproval({ conversationId: CHAT_ID, approvalId: card.id, approve: false });
   const result = await asking;
   assert.equal(result.status, "declined");
+  assert.equal(signedIn, 0);
   assert.equal(approvals(storage)[0].status, "denied");
   assert.equal(cli.sent.some((request) => request.subtype === "mcp_reconnect"), false);
 });
@@ -136,7 +150,7 @@ test("a turn that ends closes its card as closed, never as the User's Not now", 
   const asking = service.requestConnectorSignInFromTool(actor({ runId: "run-2" }), { connector: "claude.ai Sentry" });
   await waitForCard(storage);
   const chat = clone(storage.current);
-  (service as any).markPendingAppToolApprovalsForRunTerminal(chat, "run-2", "Stopped by user.");
+  chatParts(service).approvalDecisions.markPendingAppToolApprovalsForRunTerminal(chat, "run-2", "Stopped by user.");
   storage.current = chat;
   const result = await asking;
   assert.equal(result.status, "expired");
@@ -149,7 +163,7 @@ test("a member removed while its card waits: the card closes and the call ends",
   const asking = service.requestConnectorSignInFromTool(actor(), { connector: "claude.ai Sentry" });
   await waitForCard(storage);
   const chat = clone(storage.current);
-  (service as any).cleanupRemovedParticipantState(chat, (chat.metadata.participants as ChatParticipant[])[0], NOW);
+  chatParts(service).members.cleanupRemovedParticipantState(chat, (chat.metadata.participants as ChatParticipant[])[0], NOW);
   storage.current = chat;
   assert.equal((await asking).status, "expired");
   assert.equal(approvals(storage)[0].status, "expired");
@@ -171,7 +185,7 @@ test("a server whose own sign-in returns to the member's computer says so where 
 test("a member's turn stopping closes its card unanswered", async () => {
   const { service, storage } = testService({ "claude.ai Sentry": "needs-auth" });
   const controller = new AbortController();
-  (service as any).chatRunControllers.set("run-1", new Set([controller]));
+  chatParts(service).activeRuns.chatRunControllers.set("run-1", new Set([controller]));
   const asking = service.requestConnectorSignInFromTool(actor({ runId: "run-1" }), { connector: "claude.ai Sentry" });
   await waitForCard(storage);
   controller.abort();
@@ -215,7 +229,7 @@ test("a sign-in card survives the chat being read back from storage", async () =
   const { service, storage } = testService({ "claude.ai Sentry": "needs-auth" });
   const asking = service.requestConnectorSignInFromTool(actor(), { connector: "claude.ai Sentry" });
   const card = await waitForCard(storage);
-  assert.equal((service as any).isChatAppToolApproval(card), true);
+  assert.equal(isChatAppToolApproval(card), true);
   await service.respondToAppToolApproval({ conversationId: CHAT_ID, approvalId: card.id, approve: false });
   await asking;
 });

@@ -6,6 +6,7 @@
  * change through the User's server) run.
  */
 
+import { callUrgentAlertTool, type UrgentAlertServerAccess } from "./services/urgentAlertTools";
 import type {
   ArtifactDraftAudiencePolicyByAuthor,
   PublishArtifactSourceRequest
@@ -14,6 +15,7 @@ import type { ArtifactOperations } from "./services/artifactClient";
 import { validateArtifactCreateToolRequest } from "./services/artifactToolRequest";
 import type { ChatService } from "./services/chat";
 import { callMemoryTool, memoryAccessNow, type MemoryServerAccess } from "./services/memoryTools";
+import { APP_MEMORY_WRITE_TOOL } from "../shared/appMcpToolContracts";
 import {
   APP_ARTIFACT_CREATE_TOOL,
   APP_ARTIFACT_DRAFT_LIST_TOOL,
@@ -58,7 +60,7 @@ export function wireChatAppToolHandlers(appMcpService: AppMcpService, chatServic
   appMcpService.setParticipantChangeHandler((actor, request) => chatService.requestParticipantChangeFromTool(actor, request));
   appMcpService.setParticipantOptionsHandler((actor) => chatService.describeParticipantOptionsForTool(actor));
   appMcpService.setPermissionChangeHandler((actor, request) => chatService.requestPermissionChangeFromTool(actor, request));
-  appMcpService.setToolPermissionHandler((actor, request) => chatService.requestToolPermissionFromTool(actor, request));
+  appMcpService.setToolPermissionHandler((actor, request, signal) => chatService.requestToolPermissionFromTool(actor, request, signal));
   appMcpService.setConnectorSignInHandler((actor, request, signal) => chatService.requestConnectorSignInFromTool(actor, request, signal));
   appMcpService.setChatContextHandler((actor) => chatService.describeChatContextForTool(actor));
   appMcpService.setChatParticipantsHandler((actor) => chatService.describeChatParticipantsForTool(actor));
@@ -73,6 +75,8 @@ export function wireChatAppToolHandlers(appMcpService: AppMcpService, chatServic
   appMcpService.setChatReactHandler((actor, request) => chatService.reactToMessageFromTool(actor, request));
   appMcpService.setChatSendMessageHandler((actor, request) => chatService.sendChatMessageFromTool(actor, request));
   appMcpService.setChatSetTitleHandler((actor, request) => chatService.setChatTitleFromTool(actor, request));
+  appMcpService.setChatDelegateTaskHandler((actor, request) => chatService.delegateTaskFromTool(actor, request));
+  appMcpService.setChatStartAccordHandler((actor, request) => chatService.startAccordFromTool(actor, request));
   appMcpService.setScriptToolHandler((actor, toolName, request) => chatService.scriptToolFromApp(actor, toolName, request));
 }
 
@@ -83,10 +87,35 @@ export function wireChatAppToolHandlers(appMcpService: AppMcpService, chatServic
 export function wireMemoryToolHandler(
   appMcpService: AppMcpService,
   chatService: ChatService,
-  access: () => MemoryServerAccess | undefined
+  access: () => MemoryServerAccess | undefined,
+  /** Told when a member's note was written (the computer's usage signals). */
+  onNoteWritten?: () => void
 ): void {
-  appMcpService.setMemoryToolHandler((actor, toolName, request) => callMemoryTool(memoryAccessNow(access), actor, toolName, request));
+  appMcpService.setMemoryToolHandler(async (actor, toolName, request) => {
+    const result = await callMemoryTool(memoryAccessNow(access), actor, toolName, request);
+    if (onNoteWritten && toolName === APP_MEMORY_WRITE_TOOL && (result as { ok?: unknown } | undefined)?.ok === true) {
+      try {
+        onNoteWritten();
+      } catch {
+        // An observer never changes the tool's answer.
+      }
+    }
+    return result;
+  });
   chatService.setMemoryAccess(access);
+}
+
+/** Registers members' urgent alert tool (shared/urgentAlerts.ts). `access`
+ *  is read at each call: the link to the server may start after wiring. */
+export function wireUrgentAlertToolHandler(
+  appMcpService: AppMcpService,
+  access: () => UrgentAlertServerAccess | undefined
+): void {
+  appMcpService.setUrgentAlertToolHandler((actor, request) => {
+    let now: UrgentAlertServerAccess | undefined;
+    try { now = access(); } catch { now = undefined; }
+    return callUrgentAlertTool(now, actor, request);
+  });
 }
 
 /** Registers the artifact tool handler: resolves the acting member through the
